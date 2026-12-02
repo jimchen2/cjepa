@@ -12,14 +12,14 @@ class SlotFormerParams(BaseParams):
     warmup_steps_pct = 0.1
 
     dataset = 'clevrer_slots'
-    data_root = '/home/jichen/Downloads/pendulum-output/aloe_data'
-    slots_root = '/home/jichen/Downloads/pendulum-output/extraction/rollout_pendulum_videosaur_4slots_100k_obs128_lr0.0005_mask1.pkl'
-    vocab_file = '/home/jichen/Downloads/pendulum-output/aloe_data/pendulum_vocab.json'
+    data_root = '/home/jichen/Downloads/pendulum_output/aloe_data'
+    slots_root = '/home/jichen/Downloads/pendulum_output/model/pendulum-videosaur-20261022-194905/extraction/rollout_pendulum_videosaur_4slots_100k_obs128_lr0.0005_mask1.pkl'
+    vocab_file = '/home/jichen/Downloads/pendulum_output/aloe_data/pendulum_vocab.json'
     n_sample_frames = 25
     slot_size = 128
     max_n_objects = 3  # MUST BE NUM_SLOTS - 1
     max_question_len = 30
-    max_choice_len = 21
+    max_choice_len = 24
     shuffle_obj = False
     train_batch_size = 96
     val_batch_size = train_batch_size * 2

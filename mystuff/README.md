@@ -586,3 +586,206 @@ pd.DataFrame(rows).to_csv("metrics.csv", index=False)
 * **Set `max_n_objects = NUM_SLOTS - 1`** in ALOE configs (`3` for 4 slots) to account for the CLS token in `TransformerEncoderWithPosEnc`.
 * **Restore `CLEVRER_video_fn2video_path.json.bak`** before switching back to original CLEVRER experiments.
 * **Keep `cache_dir` separate** (`~/.stable_worldmodel_shift`) for intervention datasets so you do not overwrite `~/.stable_worldmodel`.
+
+
+Add the following section to `~/Downloads/cjepa/mystuff/README.md`:
+
+```markdown
+---
+
+## Step 7: Sweeping `OBS_FRAMES` & Evaluating ALOE on `intervened/`
+
+### 7.1 Make `OBS_FRAMES` Configurable
+`rollout_video_slots` in `src/train/train_causalwm_from_clevrer_slot.py` hardcodes `OBS_FRAMES = 128`. Patch it to read from the environment:
+
+```bash
+python -c "
+p = 'src/train/train_causalwm_from_clevrer_slot.py'
+s = open(p).read().replace('OBS_FRAMES = 128', 'OBS_FRAMES = int(os.environ.get(\"OBS_FRAMES\", 128))')
+open(p, 'w').write(s)
+"
+```
+
+### 7.2 Extract `intervened/` Slots & Rollout for `OBS_FRAMES` in `{96, 100, 128}`
+First check which C-JEPA checkpoint was actually saved (it may not be `epoch_30`):
+```bash
+ls -lt "$HOME/.stable_worldmodel/"*pendulum_cjepa_100k*.ckpt
+```
+
+Then extract slots for `intervened/` and run rollouts:
+```bash
+conda activate cjepa
+cd "$HOME/Downloads/cjepa"
+export LD_LIBRARY_PATH="$CONDA_PREFIX/lib/python3.10/site-packages/nvidia/cudnn/lib:$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
+export WANDB_MODE=offline
+export PYTHONPATH="$(pwd)"
+
+SHIFT_RAW="$HOME/Downloads/pendulum-output/intervened"
+SHIFT_ROOT="$HOME/.stable_worldmodel_shift"
+mkdir -p "$SHIFT_ROOT/pendulum_train"
+ln -sfn "$SHIFT_RAW/videos/train" "$SHIFT_ROOT/pendulum_train/videos"
+
+export WEIGHT="$HOME/Downloads/pendulum-output/model/pendulum-videosaur-20261022-194905/videosaur_pendulum/20261022-194905_pendulum_dinov2/checkpoints/step=100000.ckpt"
+export SAVE_DIR="$HOME/Downloads/pendulum-output/extraction/pendulum_intervened_4slots.pkl"
+
+PYTHONPATH=. python src/third_party/slotformer/base_slots/extract_videosaur.py \
+  --weight "$WEIGHT" \
+  --data_root "$SHIFT_ROOT" \
+  --save_path "$SAVE_DIR" \
+  --dataset pendulum \
+  --videosaur_config src/third_party/videosaur/configs/videosaur/pendulum_dinov2_hf.yml
+
+export CKPTPATH="$HOME/.stable_worldmodel/pendulum_cjepa_100k_epoch_7_predictor.ckpt"
+
+for OBS in 96 100 128; do
+  export OBS_FRAMES=$OBS
+  export SLOTPATH="$HOME/Downloads/pendulum-output/extraction/pendulum_intervened_4slots_100k_obs${OBS}.pkl"
+
+  python -c "
+import os, pickle
+obs = int(os.environ['OBS_FRAMES'])
+src = '$HOME/Downloads/pendulum-output/extraction/pendulum_intervened_4slots_step=100000.pkl'
+dst = os.environ['SLOTPATH']
+with open(src, 'rb') as f:
+    d = pickle.load(f)
+d_obs = {split: {k: v[:obs] for k, v in vids.items()} for split, vids in d.items()}
+with open(dst, 'wb') as f:
+    pickle.dump(d_obs, f)
+"
+
+  python src/train/train_causalwm_from_clevrer_slot.py \
+      rollout.rollout_only=true \
+      "rollout.rollout_checkpoint='${CKPTPATH}'" \
+      rollout.rollout_batch_size=64 \
+      cache_dir="$HOME/.stable_worldmodel_shift" \
+      dataset_name="pendulum" \
+      num_workers=4 \
+      batch_size=32 \
+      dinowm.history_size=6 \
+      dinowm.num_preds=10 \
+      frameskip=1 \
+      videosaur.NUM_SLOTS=4 \
+      videosaur.SLOT_DIM=128 \
+      predictor.heads=8 \
+      predictor_lr=5e-4 \
+      num_masked_slots=1 \
+      "embedding_dir='${SLOTPATH}'"
+done
+```
+
+### 7.3 Convert `intervened/` Questions, Filter OOV, & Evaluate ALOE
+Note: A parental-trained ALOE model has no `<UNK>` token, so OOV intervention-specific questions must be filtered out unless ALOE is retrained on the combined vocabulary.
+
+```bash
+python - <<'PY'
+import json, os, pickle
+from pathlib import Path
+
+home = Path.home()
+shift_dir = home / "Downloads/pendulum-output/intervened"
+aloe_shift_root = home / "Downloads/pendulum-output/aloe_data_intervened"
+(aloe_shift_root / "questions").mkdir(parents=True, exist_ok=True)
+
+# Copy parental vocab
+vocab_src = home / "Downloads/pendulum-output/aloe_data/pendulum_vocab.json"
+vocab_dst = aloe_shift_root / "pendulum_vocab.json"
+vocab_dst.write_text(vocab_src.read_text())
+vocab = json.loads(vocab_dst.read_text())
+q_vocab, a_vocab = vocab["q_vocab"], vocab["a_vocab"]
+
+def tok(s):
+    return [w for w in s.lower().replace('?', '').split(' ') if w]
+
+raw = json.loads((shift_dir / "questions/questions_train.json").read_text())
+scenes = raw["scene_annotation"] if isinstance(raw, dict) else raw
+
+out_scenes = []
+kept = dropped = 0
+for i, scene in enumerate(scenes):
+    vid_fn = os.path.basename(scene["video_filename"])
+    out_qs = []
+    for q in scene["questions"]:
+        qtype, q_str = q["question_type"], q["question"]
+        if not all(w in q_vocab for w in tok(q_str)):
+            dropped += 1
+            continue
+        if qtype == "descriptive":
+            ans = q["answer"]
+            ans = str(q["choices"][ans]) if ("choices" in q and isinstance(ans, int)) else str(ans)
+            if ans not in a_vocab:
+                dropped += 1
+                continue
+            out_qs.append({"question_id": q["question_id"], "question_type": "descriptive", "question": q_str, "answer": ans})
+        else:
+            ans_idx = int(q["answer"])
+            if not all(w in q_vocab for c in q["choices"] for w in tok(str(c))):
+                dropped += 1
+                continue
+            choices_out = [{"choice_id": cid, "choice": str(c), "answer": "correct" if cid == ans_idx else "wrong"} for cid, c in enumerate(q["choices"])]
+            out_qs.append({"question_id": q["question_id"], "question_type": qtype, "question": q_str, "choices": choices_out})
+        kept += 1
+    out_scenes.append({"scene_index": i, "video_filename": vid_fn, "questions": out_qs})
+
+for name in ["train.json", "val.json", "test.json"]:
+    (aloe_shift_root / "questions" / name).write_text(json.dumps(out_scenes))
+print(f"Kept {kept} questions, dropped {dropped} OOV questions.")
+
+# Ensure 'val' and 'test' keys exist in rollout .pkls
+ext = home / "Downloads/pendulum-output/extraction"
+for obs in [96, 100, 128]:
+    p = ext / f"rollout_pendulum_intervened_4slots_100k_obs{obs}_lr0.0005_mask1.pkl"
+    d = pickle.loads(p.read_bytes())
+    d["val"] = d["train"]
+    d["test"] = d["train"]
+    p.write_bytes(pickle.dumps(d))
+PY
+
+for OBS in 96 100 128; do
+  CFG="src/third_party/slotformer/clevrer_vqa/configs/aloe_pendulum_intervened_obs${OBS}.py"
+  cp src/third_party/slotformer/clevrer_vqa/configs/aloe_pendulum_params_rollout.py "$CFG"
+  sed -i "s|aloe_data|aloe_data_intervened|g" "$CFG"
+  sed -i "s|rollout_pendulum_videosaur_4slots_100k_obs128_lr0.0005_mask1.pkl|rollout_pendulum_intervened_4slots_100k_obs${OBS}_lr0.0005_mask1.pkl|g" "$CFG"
+done
+```
+
+Evaluate directly via `method.validation_epoch(model)` (avoids `test_clevrer_vqa.py`'s hardcoded CLEVRER `scene_index` offset):
+```bash
+CUDA_VISIBLE_DEVICES=0 python - <<'PY'
+import os, sys, torch, wandb
+from types import SimpleNamespace
+wandb.init(mode="disabled")
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.getcwd(), "src/third_party/slotformer"))
+
+from importlib.machinery import SourceFileLoader
+from clevrer_vqa.models import build_model
+from clevrer_vqa.datasets import build_dataset
+from clevrer_vqa.method import build_method
+from torch.utils.data import DataLoader
+
+ckpt_path = os.popen("ls -t $HOME/Downloads/pendulum-output/aloe_runs/*/*/epoch/model_*.pth | head -1").read().strip()
+
+for obs in [96, 100, 128]:
+    cfg_path = f"src/third_party/slotformer/clevrer_vqa/configs/aloe_pendulum_intervened_obs{obs}.py"
+    mod = SourceFileLoader("cfg", cfg_path).load_module()
+    params = mod.SlotFormerParams()
+
+    model = build_model(params).cuda().eval()
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    model.load_state_dict(ckpt.get("state_dict", ckpt))
+
+    _, val_set, collate_fn = build_dataset(params)
+    val_loader = DataLoader(val_set, params.val_batch_size, shuffle=False, num_workers=4, collate_fn=collate_fn)
+    dm = SimpleNamespace(train_loader=val_loader, val_loader=val_loader)
+
+    method = build_method(model=model, datamodule=dm, params=params, ckp_path="/tmp/aloe_eval")
+    print(f"\n=== OBS_FRAMES={obs} ===")
+    method.validation_epoch(model)
+PY
+```
+
+### Additional Pitfalls Encountered
+* **C-JEPA checkpoint epoch**: `train_causalwm_from_clevrer_slot.py` saves the best/latest checkpoint (e.g., `epoch_7_predictor.ckpt`), not necessarily `epoch_30_predictor.ckpt`. Always check `ls -lt ~/.stable_worldmodel/*pendulum_cjepa_100k*.ckpt`.
+* **ALOE `test_clevrer_vqa.py` assumptions**: Requires `test.json`, `video_slots['test']`, `video_slots['val']`, and contiguous `scene_index` (`0..N-1`). Calling `method.validation_epoch(model)` with `wandb.init(mode="disabled")`, `CUDA_VISIBLE_DEVICES=0`, and `ckp_path="/tmp/aloe_eval"` bypasses these issues.
+* **OOV questions in `intervened/`**: Parental `pendulum_vocab.json` has no `<UNK>` token; 1,543 intervention-specific questions are OOV unless ALOE is trained/fine-tuned on the combined vocabulary.
+```
