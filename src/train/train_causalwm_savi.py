@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader
 from transformers import AutoModel
 import wandb
 from src.world_models.dinowm_causal_savi import CausalWM_Savi
-from src.cjepa_predictor import MaskedSlotPredictor
+from src.cjepa_predictor import MaskedSlotPredictor, masked_slot_mse
 from src.custom_codes.custom_dataset import ClevrerVideoDataset
 from src.third_party.slotformer.base_slots.models import build_model
 import sys
@@ -198,7 +198,7 @@ def get_world_model(cfg):
         pred_output = self.model.predict(embedding)
         pixels_dim = batch["pixels_embed"].shape[-1]
         
-        if len(pred_output[1]) > 0:  # mask_indices available
+        if pred_output[1].numel() > 0:  # mask_indices available
             pred_embedding, mask_indices = pred_output
             target_embedding = batch["embed"][:, cfg.dinowm.history_size : cfg.dinowm.history_size + cfg.dinowm.num_preds, :, :]  # (B, num_pred, S, 64)
             
@@ -208,9 +208,11 @@ def get_world_model(cfg):
             # Loss 1: Masked slots in history (what was masked should be recovered)
             # Only compute loss on masked slots
             gt_history = embedding[:, :, :, :]  # Ground truth history (unmasked)
-            loss_masked_history = F.mse_loss(
-                pred_history[:, :, mask_indices, :pixels_dim],
-                gt_history[:, :, mask_indices, :pixels_dim].detach()
+            loss_masked_history = masked_slot_mse(
+                pred_history[..., :pixels_dim],
+                gt_history[..., :pixels_dim],
+                mask_indices,
+                include_anchor=cfg.get("masked_loss_include_anchor", False),
             )
             loss_future = F.mse_loss(pred_future[..., :pixels_dim], target_embedding[..., :pixels_dim].detach())
 
@@ -295,6 +297,9 @@ def get_world_model(cfg):
         dim_head=cfg.predictor.get("dim_head", 64),
         mlp_dim=cfg.predictor.get("mlp_dim", 2048),
         dropout=cfg.predictor.get("dropout", 0.1),
+        mask_mode=cfg.get("mask_mode", "fixed"),
+        causal_attention=cfg.get("causal_attention", False),
+        mask_slot_weights=cfg.get("mask_slot_weights", None),
     )
     # Build action and proprioception encoders
     if "clevrer" in cfg.dataset_name:    

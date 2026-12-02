@@ -117,6 +117,37 @@ sh script/clevrer/train_cjepa_from_slot.sh
 sh script/pusht/train_cjepa_from_slot.sh 
 ```
 
+### Masking options (more causal masking)
+
+C-JEPA masks whole object slots, not patches. For a masked object, only its
+`t=0` state is kept as an identity anchor; the rest of its history is replaced
+by a learned mask token plus a temporal embedding and an anchor projection.
+The predictor must then infer that object's trajectory from the other objects.
+
+Masking happens over slots (objects), never over pixels or patches, and it is
+applied per `(time, slot)` position: `t=0` is always visible as an identity
+anchor, history is visible only for unmasked slots, and the future is always a
+query.
+
+The following options control this intervention (see `configs/`):
+
+| Option | Values | Meaning |
+|--------|--------|---------|
+| `mask_mode` | `fixed` | Legacy behaviour: the same slots are masked for every sample and every step. |
+| | `random` | A new shared slot set is sampled at every step. |
+| | `per_sample` | An independent latent intervention per video (default). |
+| `causal_attention` | `true` / `false` | Block-causal attention over time: a token at time `t` can only read tokens at times `<= t`. Same-time object-to-object reasoning is still allowed, but a masked child cannot peek at the future of its context objects (default: `true`). |
+| `masked_loss_include_anchor` | `true` / `false` | Whether the visible `t=0` anchor is included in the masked-history loss (default: `false`, since predicting a visible anchor is just copying). |
+| `mask_slot_weights` | list or `null` | Optional per-slot sampling weights. Bias masking toward the *effect* slots (e.g. the child) and away from the *cause* slots (the parent) to inject a small causal prior (default: `null`, uniform). |
+
+To reproduce the original paper setting, use `mask_mode=fixed`,
+`causal_attention=false`, and `masked_loss_include_anchor=true`.
+
+For the full explanation (what a slot is, what masking does to a token, the
+three mask modes, block-causal attention, and how to inject a small causal
+prior such as "this slot is the child"), see
+[`docs/causal_masking.md`](docs/causal_masking.md).
+
 ### 3. Download C-JEPA checkpoints
 * We release checkpoints for C-JEPA trained with different object-centric backbones and different number of masked slots. 
 * (*) means it performs best. (See the paper for details.)

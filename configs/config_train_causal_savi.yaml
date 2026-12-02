@@ -59,6 +59,22 @@ dinowm:
 # Masked Slot Predictor Configuration
 num_masked_slots: 2  # M: number of slots to mask during training
 
+# --- Causal masking options ---
+# fixed:      legacy, the same slots are masked for the whole run
+# random:     one new shared slot set per training step
+# per_sample: independent latent intervention per video (recommended)
+mask_mode: per_sample
+# Block-causal attention over time: token t only reads tokens at times <= t.
+causal_attention: true
+# t=0 is a visible identity anchor, so do not count it in the masked loss.
+masked_loss_include_anchor: false
+# Optional causal prior: per-slot sampling weights. A higher weight masks that
+# slot more often. Put weight on the *effect* (e.g. the child) and ~0 on the
+# *cause* (the parent), so the child is predicted from a visible parent.
+# null = uniform over all slots.
+mask_slot_weights: null
+# mask_slot_weights: [0.2, 0.2, 1.0, 1.0]   # e.g. 2 parents, 2 children
+
 predictor:
   depth: 6
   heads: 16

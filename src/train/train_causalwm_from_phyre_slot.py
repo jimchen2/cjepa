@@ -16,7 +16,7 @@ from omegaconf import OmegaConf
 from torch.nn import functional as F
 from tqdm import tqdm
 import wandb
-from src.cjepa_predictor import MaskedSlotPredictor
+from src.cjepa_predictor import MaskedSlotPredictor, masked_slot_mse
 
 import pickle as pkl
 import numpy as np
@@ -176,6 +176,9 @@ def get_world_model(cfg):
         dim_head=cfg.predictor.get("dim_head", 64),
         mlp_dim=cfg.predictor.get("mlp_dim", 2048),
         dropout=cfg.predictor.get("dropout", 0.1),
+        mask_mode=cfg.get("mask_mode", "fixed"),
+        causal_attention=cfg.get("causal_attention", False),
+        mask_slot_weights=cfg.get("mask_slot_weights", None),
     )
 
 
@@ -233,11 +236,13 @@ def compute_loss(predictor, batch, cfg, device, inference=False):
 
         losses = {}
 
-        if len(mask_indices) > 0:
-            # Loss on masked slots in history
-            loss_masked_history = F.mse_loss(
-                pred_history[:, :, mask_indices, :],
-                history[:, :, mask_indices, :].detach()
+        if mask_indices.numel() > 0:
+            # Loss on masked slots in history (t=0 anchor is visible, so excluded)
+            loss_masked_history = masked_slot_mse(
+                pred_history,
+                history,
+                mask_indices,
+                include_anchor=cfg.get("masked_loss_include_anchor", False),
             )
             losses["loss_masked_history"] = loss_masked_history
         else:

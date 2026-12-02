@@ -18,7 +18,7 @@ from torch.utils.data import DataLoader
 from transformers import AutoModel
 import wandb
 from src.world_models.dinowm_causal_AP_node import CausalWM_AP
-from src.cjepa_predictor import MaskedSlot_AP_Predictor
+from src.cjepa_predictor import MaskedSlot_AP_Predictor, masked_slot_mse
 from src.third_party.videosaur.videosaur import models
 from src.custom_codes.hungarian import hungarian_matching_loss_AP, hungarian_matching_loss_with_proprio
 from src.custom_codes.custom_dataset import PushTSlotDataset
@@ -160,7 +160,7 @@ def get_world_model(cfg):
         use_hungarian = cfg.get("use_hungarian_matching", False)
         hungarian_cost_type = cfg.get("hungarian_cost_type", "mse")
         
-        if len(pred_output[1]) > 0:  # mask_indices available
+        if pred_output[1].numel() > 0:  # mask_indices available
             pred_embedding, mask_indices = pred_output
             target_embedding = embedding[:, cfg.dinowm.history_size:cfg.dinowm.history_size + cfg.dinowm.num_preds, :, :]
             
@@ -169,9 +169,12 @@ def get_world_model(cfg):
             
             # Loss on masked slots in history (no Hungarian matching for history - slots are aligned)
             gt_history = history_embed
-            loss_masked_history = F.mse_loss(
-                pred_history[:, :, mask_indices,  :],          #  action/proprio slots already excluded
-                gt_history[:, :, mask_indices,  :].detach()    #  action/proprio slots already excluded when selecting mask_indices
+            # action/proprio slots are excluded by maskable_slot_count()
+            loss_masked_history = masked_slot_mse(
+                pred_history,
+                gt_history,
+                mask_indices,
+                include_anchor=cfg.get("masked_loss_include_anchor", False),
             )
 
             if use_hungarian:
@@ -314,6 +317,9 @@ def get_world_model(cfg):
         dim_head=cfg.predictor.get("dim_head", 64),
         mlp_dim=cfg.predictor.get("mlp_dim", 2048),
         dropout=cfg.predictor.get("dropout", 0.1),
+        mask_mode=cfg.get("mask_mode", "fixed"),
+        causal_attention=cfg.get("causal_attention", False),
+        mask_slot_weights=cfg.get("mask_slot_weights", None),
         future_action_conditioning=cfg.predictor.get("future_action_conditioning", False)
     )
     
