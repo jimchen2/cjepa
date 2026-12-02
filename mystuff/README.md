@@ -8,6 +8,7 @@ Everything generated below goes under `~/Downloads/pendulum_output/`:
 ~/Downloads/pendulum_output/
 ├── model/
 │   └── pendulum-videosaur-<RUN>/               # VideoSaur --log-dir
+│       ├── extraction/                         # Extracted & rolled-out slots (.pkl)
 │       └── videosaur_pendulum/<timestamp>_pendulum_dinov2/
 │           └── checkpoints/, metrics/, tb/, settings.yaml
 ├── checkpoint-archive/
@@ -15,9 +16,8 @@ Everything generated below goes under `~/Downloads/pendulum_output/`:
 │       ├── step=<STEP>.ckpt                    # Archived checkpoints
 │       └── step=<STEP>_video_*_4slot_overlay.mp4
 ├── logs/
-├── extraction/
-│   └── pendulum_videosaur_4slots*.pkl          # Extracted & rolled-out slots
-├── aloe_data/                                  # Converted VQA JSONs & vocab
+├── aloe_data/                                  # Converted VQA JSONs & combined vocab
+├── aloe_data_intervened/                       # Converted intervened VQA JSONs
 └── aloe_runs/                                  # ALOE checkpoints & logs
 ```
 
@@ -56,7 +56,7 @@ cp src/custom_codes/misc.py src/third_party/nerv/nerv/utils/misc.py
 
 ## Step 2: Train VideoSAUR & Archive Checkpoints
 
-Dataset: `https://huggingface.co/datasets/jimchen2/pendulum_output/pendulum-cjepa-3k-new/tree/main`
+Dataset: `https://huggingface.co/datasets/jimchen2/pendulum_output/tree/main`
 
 ```bash
 conda activate cjepa
@@ -64,7 +64,7 @@ export LD_LIBRARY_PATH="$CONDA_PREFIX/lib/python3.10/site-packages/nvidia/cudnn/
 cd "$HOME/Downloads/cjepa" || exit 1
 
 OUT="$HOME/Downloads/pendulum_output"
-DATA="$OUT/pendulum-cjepa-3k-new/wds"
+DATA="$OUT/wds"
 RUN="$(date +%Y%m%d-%H%M%S)"
 MODEL="$OUT/model/pendulum-videosaur-$RUN"
 LOG="$OUT/logs/videosaur-training-$RUN.log"
@@ -143,15 +143,15 @@ export LD_LIBRARY_PATH="$CONDA_PREFIX/lib/python3.10/site-packages/nvidia/cudnn/
 cd "$HOME/Downloads/cjepa"
 
 OUT="$HOME/Downloads/pendulum_output"
-RAW="$OUT/pendulum-cjepa-3k-new"
+EXT="$OUT/model/pendulum-videosaur-20261022-194905/extraction"
 ROOT="$HOME/.stable_worldmodel"
 
-export WEIGHT="$OUT/checkpoint-archive/pendulum-ft-videosaur-20261022-201603/step=100000.ckpt"
-export SAVE_DIR="$OUT/extraction/pendulum_videosaur_4slots.pkl"
+export WEIGHT="$OUT/model/pendulum-videosaur-20261022-194905/videosaur_pendulum/20261022-194905_pendulum_dinov2/checkpoints/step=100000.ckpt"
+export SAVE_DIR="$EXT/pendulum_videosaur_4slots.pkl"
 
 mkdir -p "$ROOT/pendulum_train" "$ROOT/pendulum_val" "$(dirname "$SAVE_DIR")"
-ln -sfn "$RAW/videos/train" "$ROOT/pendulum_train/videos"
-ln -sfn "$RAW/videos/val" "$ROOT/pendulum_val/videos"
+ln -sfn "$OUT/videos/train" "$ROOT/pendulum_train/videos"
+ln -sfn "$OUT/videos/val" "$ROOT/pendulum_val/videos"
 
 PYTHONPATH=. python src/third_party/slotformer/base_slots/extract_videosaur.py \
   --weight "$WEIGHT" \
@@ -159,16 +159,16 @@ PYTHONPATH=. python src/third_party/slotformer/base_slots/extract_videosaur.py \
   --save_path "$SAVE_DIR" \
   --dataset pendulum \
   --videosaur_config src/third_party/videosaur/configs/videosaur/pendulum_dinov2_hf.yml
-# Outputs: $OUT/extraction/pendulum_videosaur_4slots_step=100000.pkl
+# Outputs: $EXT/pendulum_videosaur_4slots_step=100000.pkl
 ```
 
 ### Generate Slot Overlay Videos (Optional)
 ```bash
 PYTHONPATH=. python mystuff/extraction_reports/pendulum_plot.py \
-  --video "$RAW/videos/train/video_00046.mp4" \
+  --video "$OUT/videos/train/video_00046.mp4" \
   --checkpoint "$WEIGHT" \
   --config src/third_party/videosaur/configs/videosaur/pendulum_dinov2_hf.yml \
-  --output "$OUT/extraction/video_00046_4slot_overlay.mp4" \
+  --output "$EXT/video_00046_4slot_overlay.mp4" \
   --device cuda
 ```
 
@@ -186,7 +186,7 @@ export LD_LIBRARY_PATH=\"\$CONDA_PREFIX/lib/python3.10/site-packages/nvidia/cudn
 export WANDB_MODE=offline
 export PYTHONPATH=\"\$(pwd)\"
 export HYDRA_FULL_ERROR=1
-export SLOTPATH=\"\$HOME/Downloads/pendulum_output/extraction/pendulum_videosaur_4slots_step=100000.pkl\"
+export SLOTPATH=\"\$HOME/Downloads/pendulum_output/model/pendulum-videosaur-20261022-194905/extraction/pendulum_videosaur_4slots_step=100000.pkl\"
 
 python src/train/train_causalwm_from_clevrer_slot.py \
     cache_dir=\"\$HOME/.stable_worldmodel\" \
@@ -208,15 +208,21 @@ python src/train/train_causalwm_from_clevrer_slot.py \
 
 ---
 
-### Step 5: Parental Rollout & ALOE Training (Combined Vocab)
+## Step 5: Rollout & ALOE VQA Training (Combined Vocab)
 
-### 5.1 Slice Parental Slots (`160 -> 128`) & Rollout (`128 -> 160`)
+### 5.1 Slice Slots (`160 -> 128`) & Rollout (`128 -> 160`)
 Check which C-JEPA checkpoint was saved:
 ```bash
 ls -lt "$HOME/.stable_worldmodel/"*pendulum_cjepa_100k*.ckpt
 ```
 
 ```bash
+conda activate cjepa
+cd "$HOME/Downloads/cjepa"
+export LD_LIBRARY_PATH="$CONDA_PREFIX/lib/python3.10/site-packages/nvidia/cudnn/lib:$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
+export WANDB_MODE=offline
+export PYTHONPATH="$(pwd)"
+
 export EXT="$HOME/Downloads/pendulum_output/model/pendulum-videosaur-20261022-194905/extraction"
 export SLOTPATH="$EXT/pendulum_videosaur_4slots_100k_obs128.pkl"
 export CKPTPATH="$HOME/.stable_worldmodel/pendulum_cjepa_100k_epoch_7_predictor.ckpt"  # update epoch if different
@@ -252,7 +258,7 @@ python src/train/train_causalwm_from_clevrer_slot.py \
 ```
 
 ### 5.2 Convert VQA Schema, Build Combined Vocab, & Generate ALOE Config
-Builds `pendulum_vocab.json` from both parental and `intervened/` questions so all 3,360 intervention questions can be evaluated zero-shot without OOV drops.
+Includes `intervened/questions/questions_train.json` in `pendulum_vocab.json` so all 3,360 intervention questions can be evaluated zero-shot without OOV drops.
 
 ```bash
 python - <<'PY'
@@ -430,27 +436,24 @@ CUDA_VISIBLE_DEVICES=0 python src/aloe_train.py \
 
 ---
 
-## Step 6: Intervention Evaluation (`pendulum-shift-2`)
+## Step 6: Intervention $L_{\text{future}}$ Evaluation (`intervened/`, `OBS_FRAMES=128`)
 
-### 6.1 Download & Extract Slots
+### 6.1 Extract Slots
 ```bash
 conda activate cjepa
 export LD_LIBRARY_PATH="$CONDA_PREFIX/lib/python3.10/site-packages/nvidia/cudnn/lib:$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
 cd "$HOME/Downloads/cjepa"
 
 OUT="$HOME/Downloads/pendulum_output"
-SHIFT_RAW="$OUT/jimchen2-pendulum-shift-2"
+EXT="$OUT/model/pendulum-videosaur-20261022-194905/extraction"
+SHIFT_RAW="$OUT/intervened"
 SHIFT_ROOT="$HOME/.stable_worldmodel_shift"
-
-hf download jimchen2/jimchen2-pendulum-shift-2 \
-  --repo-type dataset \
-  --local-dir "$SHIFT_RAW"
 
 mkdir -p "$SHIFT_ROOT/pendulum_train"
 ln -sfn "$SHIFT_RAW/videos/train" "$SHIFT_ROOT/pendulum_train/videos"
 
 export WEIGHT="$OUT/model/pendulum-videosaur-20261022-194905/videosaur_pendulum/20261022-194905_pendulum_dinov2/checkpoints/step=100000.ckpt"
-export SAVE_DIR="$OUT/extraction/pendulum_shift2_4slots.pkl"
+export SAVE_DIR="$EXT/pendulum_intervened_4slots.pkl"
 
 PYTHONPATH=. python src/third_party/slotformer/base_slots/extract_videosaur.py \
   --weight "$WEIGHT" \
@@ -462,10 +465,14 @@ PYTHONPATH=. python src/third_party/slotformer/base_slots/extract_videosaur.py \
 
 ### 6.2 Slice (`160 -> 128`) & Rollout (`128 -> 160`)
 ```bash
+export EXT="$HOME/Downloads/pendulum_output/model/pendulum-videosaur-20261022-194905/extraction"
+export CKPTPATH="$HOME/.stable_worldmodel/pendulum_cjepa_100k_epoch_7_predictor.ckpt"  # update epoch if different
+export SLOTPATH="$EXT/pendulum_intervened_4slots_100k_obs128.pkl"
+
 python -c "
-import pickle
-src = '$HOME/Downloads/pendulum_output/extraction/pendulum_shift2_4slots_step=100000.pkl'
-dst = '$HOME/Downloads/pendulum_output/extraction/pendulum_shift2_4slots_100k_obs128.pkl'
+import pickle, os
+src = os.environ['EXT'] + '/pendulum_intervened_4slots_step=100000.pkl'
+dst = os.environ['SLOTPATH']
 with open(src, 'rb') as f:
     d = pickle.load(f)
 d_128 = {split: {k: v[:128] for k, v in vids.items()} for split, vids in d.items()}
@@ -475,8 +482,6 @@ with open(dst, 'wb') as f:
 
 export WANDB_MODE=offline
 export PYTHONPATH="$(pwd)"
-export CKPTPATH="$HOME/.stable_worldmodel/pendulum_cjepa_100k_epoch_4_predictor.ckpt"
-export SLOTPATH="$HOME/Downloads/pendulum_output/extraction/pendulum_shift2_4slots_100k_obs128.pkl"
 
 python src/train/train_causalwm_from_clevrer_slot.py \
     rollout.rollout_only=true \
@@ -505,8 +510,8 @@ import numpy as np
 import pandas as pd
 from pathlib import Path
 
-ext = Path.home() / "Downloads/pendulum_output/extraction"
-idx_path = Path.home() / "Downloads/pendulum_output/jimchen2-pendulum-shift-2/index_intervention.csv"
+ext = Path.home() / "Downloads/pendulum_output/model/pendulum-videosaur-20261022-194905/extraction"
+idx_path = Path.home() / "Downloads/pendulum_output/intervened/index_intervention.csv"
 df = pd.read_csv(idx_path)
 
 with open(ext / "pendulum_videosaur_4slots_step=100000.pkl", "rb") as f:
@@ -514,9 +519,9 @@ with open(ext / "pendulum_videosaur_4slots_step=100000.pkl", "rb") as f:
 with open(ext / "rollout_pendulum_videosaur_4slots_100k_obs128_lr0.0005_mask1.pkl", "rb") as f:
     orig_ro = pickle.load(f)["train"]
 
-with open(ext / "pendulum_shift2_4slots_step=100000.pkl", "rb") as f:
+with open(ext / "pendulum_intervened_4slots_step=100000.pkl", "rb") as f:
     shift_gt = pickle.load(f)["train"]
-with open(ext / "rollout_pendulum_shift2_4slots_100k_obs128_lr0.0005_mask1.pkl", "rb") as f:
+with open(ext / "rollout_pendulum_intervened_4slots_100k_obs128_lr0.0005_mask1.pkl", "rb") as f:
     shift_ro = pickle.load(f)["train"]
 
 for itype in ["light_shift", "torque_push"]:
@@ -540,77 +545,6 @@ PY
 
 ---
 
-## Offline W&B Log Extraction & Plotting
-
-```python
-# extract_wandb.py
-import json, struct
-import pandas as pd
-from wandb.proto import wandb_internal_pb2
-
-path = "/home/jichen/Downloads/cjepa/wandb/offline-run-20261111_113727-w8a3kgko/run-w8a3kgko.wandb"
-rows = []
-
-with open(path, "rb") as f:
-    f.seek(7)
-    buf = b""
-    block_idx = 0
-    while True:
-        block_size = 32761 if block_idx == 0 else 32768
-        block = f.read(block_size)
-        if not block:
-            break
-        block_idx += 1
-        pos = 0
-        while pos + 7 <= len(block):
-            crc, length, rec_type = struct.unpack("<IHB", block[pos : pos + 7])
-            pos += 7
-            if rec_type == 0 or pos + length > len(block):
-                break
-            chunk = block[pos : pos + length]
-            pos += length
-            if rec_type == 1:
-                data = chunk
-            elif rec_type == 2:
-                buf = chunk
-                continue
-            elif rec_type == 3:
-                buf += chunk
-                continue
-            elif rec_type == 4:
-                data = buf + chunk
-                buf = b""
-            else:
-                continue
-
-            pb = wandb_internal_pb2.Record()
-            pb.ParseFromString(data)
-            if pb.WhichOneof("record_type") == "history":
-                row = {}
-                for item in pb.history.item:
-                    k = item.key if item.key else "/".join(item.nested_key)
-                    row[k] = json.loads(item.value_json)
-                rows.append(row)
-
-pd.DataFrame(rows).to_csv("metrics.csv", index=False)
-```
-
----
-
-## Cautions & Known Issues
-
-* **Always run training inside `tmux` or `nohup`** (`2>&1 | tee log.txt`) to avoid `KeyboardInterrupt` or SSH disconnects.
-* **Quote `=` in Hydra CLI arguments** whenever paths contain `step=...` (e.g., `"embedding_dir='${SLOTPATH}'"`).
-* **Use `--no-deps`** when installing editable local packages so `pip` does not overwrite CUDA-specific `torch`/`torchvision` wheels.
-* **Slice `.pkl` slots to `[:128]`** before `rollout_only=true`; `rollout_video_slots` hardcodes `OBS_FRAMES = 128`.
-* **Set `max_n_objects = NUM_SLOTS - 1`** in ALOE configs (`3` for 4 slots) to account for the CLS token in `TransformerEncoderWithPosEnc`.
-* **Restore `CLEVRER_video_fn2video_path.json.bak`** before switching back to original CLEVRER experiments.
-* **Keep `cache_dir` separate** (`~/.stable_worldmodel_shift`) for intervention datasets so you do not overwrite `~/.stable_worldmodel`.
-
-
-### Step 7: Sweeping `OBS_FRAMES` & Evaluating ALOE on `intervened/`
-
-```markdown
 ## Step 7: Sweeping `OBS_FRAMES` & Evaluating ALOE on `intervened/`
 
 ### 7.1 Make `OBS_FRAMES` Configurable
@@ -624,7 +558,7 @@ open(p, 'w').write(s)
 "
 ```
 
-### 7.2 Extract `intervened/` Slots & Rollout for `OBS_FRAMES` in `{96, 100, 128}`
+### 7.2 Rollout `intervened/` for `OBS_FRAMES` in `{96, 100, 128}`
 ```bash
 conda activate cjepa
 cd "$HOME/Downloads/cjepa"
@@ -633,21 +567,6 @@ export WANDB_MODE=offline
 export PYTHONPATH="$(pwd)"
 
 EXT="$HOME/Downloads/pendulum_output/model/pendulum-videosaur-20261022-194905/extraction"
-SHIFT_RAW="$HOME/Downloads/pendulum_output/intervened"
-SHIFT_ROOT="$HOME/.stable_worldmodel_shift"
-mkdir -p "$SHIFT_ROOT/pendulum_train"
-ln -sfn "$SHIFT_RAW/videos/train" "$SHIFT_ROOT/pendulum_train/videos"
-
-export WEIGHT="$HOME/Downloads/pendulum_output/model/pendulum-videosaur-20261022-194905/videosaur_pendulum/20261022-194905_pendulum_dinov2/checkpoints/step=100000.ckpt"
-export SAVE_DIR="$EXT/pendulum_intervened_4slots.pkl"
-
-PYTHONPATH=. python src/third_party/slotformer/base_slots/extract_videosaur.py \
-  --weight "$WEIGHT" \
-  --data_root "$SHIFT_ROOT" \
-  --save_path "$SAVE_DIR" \
-  --dataset pendulum \
-  --videosaur_config src/third_party/videosaur/configs/videosaur/pendulum_dinov2_hf.yml
-
 export CKPTPATH="$HOME/.stable_worldmodel/pendulum_cjepa_100k_epoch_7_predictor.ckpt"  # update epoch if different
 
 for OBS in 96 100 128; do
@@ -743,7 +662,7 @@ for OBS in 96 100 128; do
 done
 ```
 
-Evaluate directly via `method.validation_epoch(model)`:
+Evaluate directly via `method.validation_epoch(model)` (avoids `test_clevrer_vqa.py`'s hardcoded CLEVRER `scene_index` offset):
 ```bash
 CUDA_VISIBLE_DEVICES=0 python - <<'PY'
 import os, sys, torch, wandb
@@ -779,10 +698,72 @@ for obs in [96, 100, 128]:
 PY
 ```
 
+---
 
+## Offline W&B Log Extraction & Plotting
 
-### Additional Pitfalls Encountered
-* **C-JEPA checkpoint epoch**: `train_causalwm_from_clevrer_slot.py` saves the best/latest checkpoint (e.g., `epoch_7_predictor.ckpt`), not necessarily `epoch_30_predictor.ckpt`. Always check `ls -lt ~/.stable_worldmodel/*pendulum_cjepa_100k*.ckpt`.
-* **ALOE `test_clevrer_vqa.py` assumptions**: Requires `test.json`, `video_slots['test']`, `video_slots['val']`, and contiguous `scene_index` (`0..N-1`). Calling `method.validation_epoch(model)` with `wandb.init(mode="disabled")`, `CUDA_VISIBLE_DEVICES=0`, and `ckp_path="/tmp/aloe_eval"` bypasses these issues.
-* **OOV questions in `intervened/`**: Parental `pendulum_vocab.json` has no `<UNK>` token; 1,543 intervention-specific questions are OOV unless ALOE is trained/fine-tuned on the combined vocabulary.
+```python
+# extract_wandb.py
+import json, struct
+import pandas as pd
+from wandb.proto import wandb_internal_pb2
+
+path = "/home/jichen/Downloads/cjepa/wandb/offline-run-20261111_113727-w8a3kgko/run-w8a3kgko.wandb"
+rows = []
+
+with open(path, "rb") as f:
+    f.seek(7)
+    buf = b""
+    block_idx = 0
+    while True:
+        block_size = 32761 if block_idx == 0 else 32768
+        block = f.read(block_size)
+        if not block:
+            break
+        block_idx += 1
+        pos = 0
+        while pos + 7 <= len(block):
+            crc, length, rec_type = struct.unpack("<IHB", block[pos : pos + 7])
+            pos += 7
+            if rec_type == 0 or pos + length > len(block):
+                break
+            chunk = block[pos : pos + length]
+            pos += length
+            if rec_type == 1:
+                data = chunk
+            elif rec_type == 2:
+                buf = chunk
+                continue
+            elif rec_type == 3:
+                buf += chunk
+                continue
+            elif rec_type == 4:
+                data = buf + chunk
+                buf = b""
+            else:
+                continue
+
+            pb = wandb_internal_pb2.Record()
+            pb.ParseFromString(data)
+            if pb.WhichOneof("record_type") == "history":
+                row = {}
+                for item in pb.history.item:
+                    k = item.key if item.key else "/".join(item.nested_key)
+                    row[k] = json.loads(item.value_json)
+                rows.append(row)
+
+pd.DataFrame(rows).to_csv("metrics.csv", index=False)
 ```
+
+---
+
+## Cautions & Known Issues
+
+* **Always run training inside `tmux` or `nohup`** (`2>&1 | tee log.txt`) to avoid `KeyboardInterrupt` or SSH disconnects.
+* **Quote `=` in Hydra CLI arguments** whenever paths contain `step=...` (e.g., `"embedding_dir='${SLOTPATH}'"`).
+* **Use `--no-deps`** when installing editable local packages so `pip` does not overwrite CUDA-specific `torch`/`torchvision` wheels.
+* **Check C-JEPA checkpoint epoch**: `train_causalwm_from_clevrer_slot.py` saves the best/latest checkpoint (e.g., `epoch_7_predictor.ckpt`), not necessarily `epoch_30_predictor.ckpt`. Always run `ls -lt ~/.stable_worldmodel/*pendulum_cjepa_100k*.ckpt`.
+* **Set `max_n_objects = NUM_SLOTS - 1`** in ALOE configs (`3` for 4 slots) to account for the CLS token in `TransformerEncoderWithPosEnc`.
+* **ALOE `test_clevrer_vqa.py` assumptions**: Requires `test.json`, `video_slots['test']`, `video_slots['val']`, and contiguous `scene_index` (`0..N-1`). Calling `method.validation_epoch(model)` with `wandb.init(mode="disabled")`, `CUDA_VISIBLE_DEVICES=0`, and `ckp_path="/tmp/aloe_eval"` bypasses these issues.
+* **Restore `CLEVRER_video_fn2video_path.json.bak`** before switching back to original CLEVRER experiments.
+* **Keep `cache_dir` separate** (`~/.stable_worldmodel_shift`) for intervention datasets so you do not overwrite `~/.stable_worldmodel`.
