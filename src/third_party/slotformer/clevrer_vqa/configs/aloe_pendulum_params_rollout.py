@@ -3,23 +3,21 @@ from nerv.training import BaseParams
 
 class SlotFormerParams(BaseParams):
     project = 'SlotFormer_Pendulum'
-
     gpus = 1
     max_epochs = 100
     eval_interval = 5
     save_epoch_end = True
     n_samples = 5
-
     lr = 1e-3
     warmup_steps_pct = 0.1
 
     dataset = 'clevrer_slots'
-    data_root = '/home/jichen/Downloads/pendulum_output/aloe_data'
-    slots_root = '/home/jichen/Downloads/pendulum_output/extraction/rollout_pendulum_videosaur_4slots_100k_obs128_lr0.0005_mask1.pkl'
-    vocab_file = '/home/jichen/Downloads/pendulum_output/aloe_data/pendulum_vocab.json'
+    data_root = '/home/jichen/Downloads/pendulum-output/aloe_data'
+    slots_root = '/home/jichen/Downloads/pendulum-output/extraction/rollout_pendulum_videosaur_4slots_100k_obs128_lr0.0005_mask1.pkl'
+    vocab_file = '/home/jichen/Downloads/pendulum-output/aloe_data/pendulum_vocab.json'
     n_sample_frames = 25
     slot_size = 128
-    max_n_objects = 3
+    max_n_objects = 3  # MUST BE NUM_SLOTS - 1
     max_question_len = 30
     max_choice_len = 21
     shuffle_obj = False
@@ -40,7 +38,6 @@ class SlotFormerParams(BaseParams):
     )
     vision_dict = dict(vision_dim=slot_size)
     loss_dict = dict(use_mask_obj_loss=False)
-
     cls_answer_loss_w = 1.
     mc_answer_loss_w = 1.
     mask_obj_loss_w = 0.01

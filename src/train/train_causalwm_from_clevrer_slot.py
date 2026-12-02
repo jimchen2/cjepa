@@ -25,7 +25,7 @@ import os
 
 
 DINO_PATCH_SIZE = 14  # DINO encoder uses 14x14 patches
-OBS_FRAMES = 128
+OBS_FRAMES = int(os.environ.get("OBS_FRAMES", 128))
 TARGET_LEN = 160
 
 
