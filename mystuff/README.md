@@ -545,7 +545,7 @@ PY
 
 ---
 
-## Step 7: Sweeping `OBS_FRAMES` & Evaluating ALOE on `intervened/`
+## Step 7: Sweeping `OBS_FRAMES` & Evaluating on `intervened/`
 
 ### 7.1 Make `OBS_FRAMES` Configurable
 `rollout_video_slots` in `src/train/train_causalwm_from_clevrer_slot.py` hardcodes `OBS_FRAMES = 128`. Patch it to read from the environment:
@@ -605,7 +605,40 @@ with open(dst, 'wb') as f:
 done
 ```
 
-### 7.3 Convert All 3,360 `intervened/` Questions & Evaluate ALOE
+### 7.3 Compute $L_{\text{future}}$ Across `OBS_FRAMES`
+```bash
+python - <<'PY'
+import pickle
+import numpy as np
+import pandas as pd
+from pathlib import Path
+
+ext = Path.home() / "Downloads/pendulum_output/model/pendulum-videosaur-20261022-194905/extraction"
+df = pd.read_csv(Path.home() / "Downloads/pendulum_output/intervened/index_intervention.csv")
+
+with open(ext / "pendulum_intervened_4slots_step=100000.pkl", "rb") as f:
+    shift_gt = pickle.load(f)["train"]
+
+for obs in [96, 100, 128]:
+    with open(ext / f"rollout_pendulum_intervened_4slots_100k_obs{obs}_lr0.0005_mask1.pkl", "rb") as f:
+        shift_ro = pickle.load(f)["train"]
+    print(f"\n=== OBS_FRAMES={obs} (evaluating frames {obs}..159) ===")
+    for itype in ["light_shift", "torque_push"]:
+        sub = df[df["intervention_type"] == itype]
+        mses = [
+            np.mean((shift_ro[f"{row['video_id']}.mp4"][obs:160] - shift_gt[f"{row['video_id']}.mp4"][obs:160]) ** 2)
+            for _, row in sub.iterrows()
+            if f"{row['video_id']}.mp4" in shift_gt
+        ]
+        print(f"  {itype:12s} (n={len(mses)}): {np.mean(mses):.6f} ± {np.std(mses):.6f}")
+PY
+```
+
+**Reference Results ($L_{\text{future}}$ on `intervened/`):**
+* `torque_push`: `0.038855 ± 0.007391` (`obs=96`) $\rightarrow$ `0.035007 ± 0.007482` (`obs=100`) $\rightarrow$ `0.020461 ± 0.003451` (`obs=128`)
+* `light_shift`: `0.049945 ± 0.016218` (`obs=96`) $\rightarrow$ `0.053721 ± 0.016729` (`obs=100`) $\rightarrow$ `0.052986 ± 0.022406` (`obs=128`)
+
+### 7.4 Convert All 3,360 `intervened/` Questions & Evaluate ALOE
 ```bash
 python - <<'PY'
 import json, os, pickle
@@ -617,8 +650,7 @@ aloe_shift_root = home / "Downloads/pendulum_output/aloe_data_intervened"
 (aloe_shift_root / "questions").mkdir(parents=True, exist_ok=True)
 
 vocab_src = home / "Downloads/pendulum_output/aloe_data/pendulum_vocab.json"
-vocab_dst = aloe_shift_root / "pendulum_vocab.json"
-vocab_dst.write_text(vocab_src.read_text())
+(aloe_shift_root / "pendulum_vocab.json").write_text(vocab_src.read_text())
 
 raw = json.loads((shift_dir / "questions/questions_train.json").read_text())
 scenes = raw["scene_annotation"] if isinstance(raw, dict) else raw
@@ -645,6 +677,7 @@ for name in ["train.json", "val.json", "test.json"]:
     (aloe_shift_root / "questions" / name).write_text(json.dumps(out_scenes))
 print(f"Converted all {total_qs} questions.")
 
+# Ensure 'val' and 'test' keys exist in rollout .pkls
 ext = home / "Downloads/pendulum_output/model/pendulum-videosaur-20261022-194905/extraction"
 for obs in [96, 100, 128]:
     p = ext / f"rollout_pendulum_intervened_4slots_100k_obs{obs}_lr0.0005_mask1.pkl"
@@ -652,6 +685,12 @@ for obs in [96, 100, 128]:
     d["val"] = d["train"]
     d["test"] = d["train"]
     p.write_bytes(pickle.dumps(d))
+
+# Point val video_fn2path to intervened/videos/train
+cache_file = home / "Downloads/cjepa/src/third_party/slotformer/clevrer_vqa/datasets/cache/CLEVRER_video_fn2video_path.json"
+d = json.loads(cache_file.read_text())
+d["val"] = {p.name: str(p) for p in sorted((shift_dir / "videos/train").glob("*.mp4"))}
+cache_file.write_text(json.dumps(d))
 PY
 
 for OBS in 96 100 128; do
@@ -698,62 +737,6 @@ for obs in [96, 100, 128]:
 PY
 ```
 
----
-
-## Offline W&B Log Extraction & Plotting
-
-```python
-# extract_wandb.py
-import json, struct
-import pandas as pd
-from wandb.proto import wandb_internal_pb2
-
-path = "/home/jichen/Downloads/cjepa/wandb/offline-run-20261111_113727-w8a3kgko/run-w8a3kgko.wandb"
-rows = []
-
-with open(path, "rb") as f:
-    f.seek(7)
-    buf = b""
-    block_idx = 0
-    while True:
-        block_size = 32761 if block_idx == 0 else 32768
-        block = f.read(block_size)
-        if not block:
-            break
-        block_idx += 1
-        pos = 0
-        while pos + 7 <= len(block):
-            crc, length, rec_type = struct.unpack("<IHB", block[pos : pos + 7])
-            pos += 7
-            if rec_type == 0 or pos + length > len(block):
-                break
-            chunk = block[pos : pos + length]
-            pos += length
-            if rec_type == 1:
-                data = chunk
-            elif rec_type == 2:
-                buf = chunk
-                continue
-            elif rec_type == 3:
-                buf += chunk
-                continue
-            elif rec_type == 4:
-                data = buf + chunk
-                buf = b""
-            else:
-                continue
-
-            pb = wandb_internal_pb2.Record()
-            pb.ParseFromString(data)
-            if pb.WhichOneof("record_type") == "history":
-                row = {}
-                for item in pb.history.item:
-                    k = item.key if item.key else "/".join(item.nested_key)
-                    row[k] = json.loads(item.value_json)
-                rows.append(row)
-
-pd.DataFrame(rows).to_csv("metrics.csv", index=False)
-```
 
 ---
 
