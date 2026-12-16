@@ -57,6 +57,8 @@ class MaskedSlotPredictor(nn.Module):
         dim_head: int = 64,
         mlp_dim: int = 2048,
         dropout: float = 0.1,
+        mask_ratio=None,
+        legacy_shared_mask: bool = False,
     ):
         super().__init__()
         self.num_slots = num_slots
@@ -64,7 +66,23 @@ class MaskedSlotPredictor(nn.Module):
         self.history_frames = history_frames
         self.pred_frames = pred_frames
         self.total_frames = history_frames + pred_frames
+        eligible = num_slots - (2 if isinstance(self, MaskedSlot_AP_Predictor) else 0)
+        if mask_ratio is not None:
+            # Numeric fractions in [0, 1]; values > 1 or strings ending in % are percentages.
+            if isinstance(mask_ratio, str) and mask_ratio.endswith("%"):
+                ratio = float(mask_ratio[:-1]) / 100
+            else:
+                ratio = float(mask_ratio)
+                if ratio > 1:
+                    ratio /= 100
+            if not 0 <= ratio <= 1:
+                raise ValueError("mask_ratio must be a fraction in [0, 1] or percentage in [0, 100]")
+            num_masked_slots = int(eligible * ratio + 0.5)
+        if not isinstance(num_masked_slots, int) or not 0 <= num_masked_slots <= eligible:
+            raise ValueError(f"num_masked_slots must be between 0 and {eligible}")
         self.num_masked_slots = num_masked_slots
+        self.legacy_shared_mask = legacy_shared_mask
+        self.mask_rng = np.random.RandomState(seed)
         self.seed = seed
         
         # 1. Learnable Mask Token (Query Base)
@@ -91,22 +109,22 @@ class MaskedSlotPredictor(nn.Module):
         self.to_out = nn.Linear(slot_dim, slot_dim)
 
     def get_mask_indices(self, batch_size, device):
-        """
-        Selects N slots to be masked per sample (or shared across batch).
-        Here, we implement shared masking across the batch for simplicity, 
-        but it can be easily made per-sample.
-        """
-        rng = np.random.RandomState(self.seed)
-        
-        # Select N indices out of num_slots
-        masked_indices = rng.choice(self.num_slots, self.num_masked_slots, replace=False)
-        
-        # Create boolean mask for logic (True = Masked/Target, False = Visible/Context)
-        # This is strictly about "Slot" masking. Time masking logic is handled in prepare_input.
-        is_slot_masked = torch.zeros(self.num_slots, dtype=torch.bool, device=device)
-        is_slot_masked[masked_indices] = True
-        
-        return is_slot_masked, torch.from_numpy(masked_indices).to(device)
+        """Return a (B, S) mask and (B, M) indices; t=0 remains visible."""
+        eligible = self.num_slots - (2 if isinstance(self, MaskedSlot_AP_Predictor) else 0)
+        if getattr(self, "legacy_shared_mask", False):
+            # Reproduce the historical fixed, batch-shared selection.
+            rng = np.random.RandomState(self.seed)
+            indices = np.broadcast_to(rng.choice(eligible, self.num_masked_slots, replace=False),
+                                      (batch_size, self.num_masked_slots)).copy()
+        else:
+            if not hasattr(self, "mask_rng"):
+                self.mask_rng = np.random.RandomState(self.seed)
+            indices = np.stack([self.mask_rng.choice(eligible, self.num_masked_slots, replace=False)
+                                for _ in range(batch_size)])
+        indices = torch.as_tensor(indices, dtype=torch.long, device=device)
+        mask = torch.zeros((batch_size, self.num_slots), dtype=torch.bool, device=device)
+        mask.scatter_(1, indices, True)
+        return mask, indices
 
     def prepare_input(self, x):
         """
@@ -131,7 +149,8 @@ class MaskedSlotPredictor(nn.Module):
         if self.num_masked_slots > 0 :
             is_slot_masked, masked_indices = self.get_mask_indices(B, device)
         else:
-            masked_indices = torch.tensor([], dtype=torch.long, device=device)
+            masked_indices = torch.empty((B, 0), dtype=torch.long, device=device)
+            is_slot_masked = torch.zeros((B, S), dtype=torch.bool, device=device)
         
         # 2. Prepare Base Components
         # Anchors: First frame of all slots (B, S, D)
@@ -168,24 +187,12 @@ class MaskedSlotPredictor(nn.Module):
         # This ensures the Anchor is physically present in the input
         final_input[:, 0, :, :] = x[:, 0, :, :] + self.time_pos_embed[:, 0, :, :]
         
-        # (B) For UNMASKED (Context) slots, overwrite history (t=1 to T_hist-1)
-        # Filter indices for unmasked slots
-        if self.num_masked_slots > 0:
-            unmasked_indices = torch.where(~is_slot_masked)[0]
-        else:
-            unmasked_indices = torch.arange(0, x.shape[2])
-        
-        if len(unmasked_indices) > 0 and T_hist > 1:
-            # Extract real history for unmasked slots
-            # x[:, 1:, ...] matches T_hist-1 frames
-            real_history = x[:, 1:, unmasked_indices, :]
-            
-            # Add corresponding TimePE
-            history_pos = self.time_pos_embed[:, 1:T_hist, :, :].expand(B, T_hist-1, S, D)
-            history_pos_unmasked = history_pos[:, :, unmasked_indices, :]
-            
-            # Overwrite in final_input
-            final_input[:, 1:T_hist, unmasked_indices, :] = real_history + history_pos_unmasked
+        # (B) Each sample has its own context slots.
+        if T_hist > 1:
+            real_history = x[:, 1:T_hist] + self.time_pos_embed[:, 1:T_hist]
+            final_input[:, 1:T_hist] = torch.where(
+                is_slot_masked[:, None, :, None], final_input[:, 1:T_hist], real_history
+            )
 
         # Note: 
         # - Masked slots at t >= 1 remain as "Query Input".
@@ -340,6 +347,8 @@ class MaskedSlot_AP_Predictor(MaskedSlotPredictor):
         mlp_dim: int = 2048,
         dropout: float = 0.1,
         future_action_conditioning: bool = False,  # If True, includes action conditioning in future frames
+        mask_ratio=None,
+        legacy_shared_mask: bool = False,
     ):
         super().__init__(
             num_slots=num_slots,
@@ -347,6 +356,8 @@ class MaskedSlot_AP_Predictor(MaskedSlotPredictor):
             history_frames=history_frames,
             pred_frames=pred_frames,
             num_masked_slots=num_masked_slots,
+            mask_ratio=mask_ratio,
+            legacy_shared_mask=legacy_shared_mask,
             seed=seed,
             depth=depth,
             heads=heads,
@@ -357,16 +368,3 @@ class MaskedSlot_AP_Predictor(MaskedSlotPredictor):
 
         self.future_action_conditioning = future_action_conditioning
 
-    def get_mask_indices(self, batch_size, device):
-        rng = np.random.RandomState(self.seed)
-        
-        # Select N indices out of num_slots
-        masked_indices = rng.choice(self.num_slots-2, self.num_masked_slots, replace=False) # excluding the last 2 slots: proprio and action
-        
-        # Create boolean mask for logic (True = Masked/Target, False = Visible/Context)
-        # This is strictly about "Slot" masking. Time masking logic is handled in prepare_input.
-        is_slot_masked = torch.zeros(self.num_slots, dtype=torch.bool, device=device)
-        is_slot_masked[masked_indices] = True
-        
-        return is_slot_masked, torch.from_numpy(masked_indices).to(device)
-    

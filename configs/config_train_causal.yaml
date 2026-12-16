@@ -52,6 +52,9 @@ dinowm:
 
 # Masked Slot Predictor Configuration
 num_masked_slots: 2  # M: number of slots to mask during training
+mask_ratio: null  # Overrides num_masked_slots; fraction (0..1), percentage (1..100), or "50%".
+legacy_shared_mask: false  # Fixed, shared mask from the original implementation.
+legacy_include_anchor_loss: false  # Include visible t=0 in masked history loss.
 
 predictor:
   depth: 6
