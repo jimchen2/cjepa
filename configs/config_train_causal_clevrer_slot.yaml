@@ -21,6 +21,7 @@ cache_dir: null
 
 rollout:
   save_rollout: true
+  legacy_rollout_loop: false  # Reproduce the old chunk-count loop.
   rollout_batch_size: 64
   rollout_only: false
   rollout_checkpoint: null
@@ -55,11 +56,14 @@ dinowm:
   action_embed_dim: 10
 
 # Masked Slot Predictor Configuration
-num_masked_slots: 2  # M: number of slots to mask during training (integer modes; set null to use mask_ratio)
+num_masked_slots: 2  # M: number of slots to mask during training
+mask_ratio: null  # Overrides num_masked_slots for per_sample mode; fraction, percentage, or "50%".
+legacy_shared_mask: false
+legacy_include_anchor_loss: false
 
 # Causal / parent-child masking & attention options (defaults preserve legacy behavior)
 causal:
-  mask_mode: fixed                   # fixed | random | ratio | causal_child | causal_parent | causal_pair | partial_child | post_intervention
+  mask_mode: per_sample                   # per_sample | fixed | random | ratio | causal_child | causal_parent | causal_pair | partial_child | post_intervention
   mask_ratio: null                   # Continuous percentage in [0.0, 1.0], e.g. 0.25, 0.4, 0.6 (used by mask_mode=ratio or when num_masked_slots=null)
   min_visible_slots: 1               # Keep at least this many context slots visible when sampling randomly/by ratio
   parent_slots: null                 # Global parent slot indices, e.g. [0]

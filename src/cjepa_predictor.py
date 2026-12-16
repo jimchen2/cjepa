@@ -7,6 +7,7 @@ import numpy as np
 
 VALID_MASK_MODES = (
     "fixed",
+    "per_sample",
     "random",
     "ratio",
     "causal_child",
@@ -158,8 +159,9 @@ class MaskedSlotPredictor(nn.Module):
         mlp_dim: int = 2048,
         dropout: float = 0.1,
         # --- Causal / parent-child masking extensions (all default to legacy behavior) ---
-        mask_mode: str = "fixed",
+        mask_mode: str = "per_sample",
         mask_ratio: float = None,
+        legacy_shared_mask: bool = False,
         min_visible_slots: int = 1,
         parent_slots=None,
         child_slots=None,
@@ -180,8 +182,15 @@ class MaskedSlotPredictor(nn.Module):
             raise ValueError(f"attn_mask_mode '{attn_mask_mode}' not in {VALID_ATTN_MASK_MODES}")
         if child_reveal_mode not in VALID_REVEAL_MODES:
             raise ValueError(f"child_reveal_mode '{child_reveal_mode}' not in {VALID_REVEAL_MODES}")
-        if mask_ratio is not None and not (0.0 <= float(mask_ratio) <= 1.0):
-            raise ValueError(f"mask_ratio must be in [0.0, 1.0], got {mask_ratio}")
+        if mask_ratio is not None:
+            if isinstance(mask_ratio, str) and mask_ratio.endswith("%"):
+                mask_ratio = float(mask_ratio[:-1]) / 100
+            else:
+                mask_ratio = float(mask_ratio)
+                if mask_ratio > 1:
+                    mask_ratio /= 100
+            if not 0 <= mask_ratio <= 1:
+                raise ValueError("mask_ratio must be a fraction in [0, 1] or percentage in [0, 100]")
         if not (0.0 <= float(child_reveal_prob) <= 1.0):
             raise ValueError(f"child_reveal_prob must be in [0.0, 1.0], got {child_reveal_prob}")
         if not (0.0 <= float(partial_child_fraction) <= 1.0):
@@ -200,7 +209,15 @@ class MaskedSlotPredictor(nn.Module):
         self.history_frames = history_frames
         self.pred_frames = pred_frames
         self.total_frames = history_frames + pred_frames
+        if mask_mode == "per_sample":
+            avail = num_slots - num_protected_tail_slots
+            if mask_ratio is not None:
+                num_masked_slots = int(avail * mask_ratio + 0.5)
+            if not isinstance(num_masked_slots, int) or not 0 <= num_masked_slots <= avail:
+                raise ValueError(f"num_masked_slots must be between 0 and {avail}")
         self.num_masked_slots = num_masked_slots
+        self.legacy_shared_mask = legacy_shared_mask
+        self.mask_rng = np.random.RandomState(seed)
         self.seed = seed
 
         # Causal / masking configuration (stored as plain attrs so legacy state_dicts load with strict=True)
@@ -350,6 +367,19 @@ class MaskedSlotPredictor(nn.Module):
         In ``"random"`` / ``"ratio"``, samples freshly on each call.
         """
         avail = self.num_slots - self.num_protected_tail_slots
+        if self.mask_mode == "per_sample":
+            k = self.num_masked_slots
+            if getattr(self, "legacy_shared_mask", False):
+                rng = np.random.RandomState(self.seed)
+                indices = np.broadcast_to(rng.choice(avail, k, replace=False), (batch_size, k)).copy()
+            else:
+                if not hasattr(self, "mask_rng"):
+                    self.mask_rng = np.random.RandomState(self.seed)
+                indices = np.stack([self.mask_rng.choice(avail, k, replace=False) for _ in range(batch_size)])
+            indices = torch.as_tensor(indices, dtype=torch.long, device=device)
+            mask = torch.zeros((batch_size, self.num_slots), dtype=torch.bool, device=device)
+            mask.scatter_(1, indices, True)
+            return mask, indices
         if self.mask_mode == "fixed":
             k = self._effective_k(avail, allow_all=True)
             rng = np.random.RandomState(self.seed)
@@ -374,6 +404,12 @@ class MaskedSlotPredictor(nn.Module):
         """
         avail = self.num_slots - self.num_protected_tail_slots
         resolved_adj = self._resolve_graph(batch_size, device, causal_adj, parent_slots, child_slots)
+
+        if self.mask_mode == "per_sample":
+            mask, indices = self.get_mask_indices(batch_size, device)
+            # Reveals or post-intervention masking require the full time-dependent grid.
+            needs_grid = self.child_reveal_frames > 0 or self.child_reveal_prob > 0
+            return mask, None if needs_grid else indices, resolved_adj
 
         if self.mask_mode == "fixed":
             row_mask, masked_idx = self.get_mask_indices(batch_size, device)
@@ -680,8 +716,8 @@ class MaskedSlotPredictor(nn.Module):
             return_mask_grid: if True, return bool mask (B, T_hist, S) instead of legacy indices
         Returns:
             full_input: (B, T_total, S, D)
-            mask_info: (B, T_hist, S) bool grid if ``return_mask_grid`` else 1D slot indices
-                       (or 2D (B, T_hist, S) bool grid when masking is per-sample)
+            mask_info: (B, T_hist, S) bool grid if requested or time-dependent,
+                       otherwise shared (M,) or per-sample (B, M) slot indices
         """
         final_input, history_mask, legacy_indices, _ = self._prepare_input_and_graph(
             x, causal_adj=causal_adj, parent_slots=parent_slots, child_slots=child_slots
@@ -885,4 +921,3 @@ class MaskedSlot_AP_Predictor(MaskedSlotPredictor):
         )
 
         self.future_action_conditioning = future_action_conditioning
-    

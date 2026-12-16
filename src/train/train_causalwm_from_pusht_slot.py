@@ -27,6 +27,7 @@ from torch.utils.data import Dataset, DataLoader
 from loguru import logger as logging
 from omegaconf import OmegaConf
 from torch.nn import functional as F
+from src.masking import masked_history_loss
 from einops import rearrange, repeat
 from src.cjepa_predictor import MaskedSlotPredictor
 from src.world_models.dinowm_causal import CausalWM, Embedder
@@ -174,7 +175,7 @@ def get_world_model(cfg):
         use_hungarian = cfg.get("use_hungarian_matching", False)
         hungarian_cost_type = cfg.get("hungarian_cost_type", "mse")
 
-        if len(pred_output[1]) > 0:  # mask_indices available
+        if pred_output[1].numel() > 0:  # mask_indices available
             pred_embedding, mask_indices = pred_output
             target_embedding = embedding[:, cfg.dinowm.history_size:cfg.dinowm.history_size + cfg.dinowm.num_preds, :, :]
             
@@ -183,9 +184,9 @@ def get_world_model(cfg):
             
             # Loss on masked slots in history (no Hungarian matching for history - slots are aligned)
             gt_history = history_embed
-            loss_masked_history = F.mse_loss(
-                pred_history[:, :, mask_indices, :pixels_dim],
-                gt_history[:, :, mask_indices, :pixels_dim].detach()
+            loss_masked_history = masked_history_loss(
+                pred_history[..., :pixels_dim], gt_history[..., :pixels_dim], mask_indices,
+                include_anchor=cfg.get("legacy_include_anchor_loss", False),
             )
             
             # Loss on future prediction - use Hungarian matching if enabled
@@ -334,6 +335,8 @@ def get_world_model(cfg):
         history_frames=cfg.dinowm.history_size,
         pred_frames=cfg.dinowm.num_preds,
         num_masked_slots=cfg.get("num_masked_slots", 2),
+        mask_ratio=cfg.get("mask_ratio", None),
+        legacy_shared_mask=cfg.get("legacy_shared_mask", False),
         seed=cfg.seed,
         depth=cfg.predictor.get("depth", 6),
         heads=cfg.predictor.get("heads", 16),

@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 from loguru import logger as logging
 from omegaconf import OmegaConf
 from torch.nn import functional as F
+from src.masking import masked_history_loss
 from tqdm import tqdm
 import wandb
 from src.cjepa_predictor import MaskedSlotPredictor
@@ -169,7 +170,9 @@ def get_world_model(cfg):
         slot_dim=cfg.videosaur.SLOT_DIM,  # 64 or higher if action/proprio included
         history_frames=cfg.dinowm.history_size,  # T: history length
         pred_frames=cfg.dinowm.num_preds,  # number of future frames to predict
-        num_masked_slots=cfg.get("num_masked_slots", 2),  # M: number of slots to mask
+        num_masked_slots=cfg.get("num_masked_slots", 2),
+        mask_ratio=cfg.get("mask_ratio", None),
+        legacy_shared_mask=cfg.get("legacy_shared_mask", False),  # M: number of slots to mask
         seed=cfg.seed,  # for reproducible masking
         depth=cfg.predictor.get("depth", 6),
         heads=cfg.predictor.get("heads", 16),
@@ -233,11 +236,11 @@ def compute_loss(predictor, batch, cfg, device, inference=False):
 
         losses = {}
 
-        if len(mask_indices) > 0:
+        if mask_indices.numel() > 0:
             # Loss on masked slots in history
-            loss_masked_history = F.mse_loss(
-                pred_history[:, :, mask_indices, :],
-                history[:, :, mask_indices, :].detach()
+            loss_masked_history = masked_history_loss(
+                pred_history[..., :], history[..., :], mask_indices,
+                include_anchor=cfg.get("legacy_include_anchor_loss", False),
             )
             losses["loss_masked_history"] = loss_masked_history
         else:
@@ -310,6 +313,10 @@ def rollout_video_slots(predictor, pre_slots, cfg, device, batch_size=None):
     history_len = cfg.dinowm.history_size
     pred_len = cfg.dinowm.num_preds
     frameskip = cfg.frameskip
+    if frameskip <= 0 or pred_len <= 0 or history_len <= 0:
+        raise ValueError("frameskip, history_size and num_preds must be positive")
+    if history_len * frameskip > OBS_FRAMES:
+        raise ValueError("not enough observed frames for the requested history and frameskip")
 
     # Default batch size: number of available GPUs
     if batch_size is None:
@@ -355,24 +362,25 @@ def rollout_video_slots(predictor, pre_slots, cfg, device, batch_size=None):
             history = extended_slots[:, history_indices, :, :]  # [B, history_len, N, C]
 
             # Calculate how many autoregressive steps needed
-            num_pred_frames_needed = (frames_to_predict + frameskip - 1) // frameskip
+            legacy_loop = cfg.rollout.get("legacy_rollout_loop", False)
+            num_pred_frames_needed = ((frames_to_predict + frameskip - 1) // frameskip
+                                      if legacy_loop else
+                                      max(0, (frames_to_predict - off_idx + frameskip - 1) // frameskip))
+            if not num_pred_frames_needed:
+                all_pred_slots.append(extended_slots[:, :0])
+                continue
 
             pred_frames_list = []
             current_history = history
 
-            while len(pred_frames_list) < num_pred_frames_needed:
+            while (len(pred_frames_list) if legacy_loop
+                   else sum(chunk.shape[1] for chunk in pred_frames_list)) < num_pred_frames_needed:
                 # Predict next pred_len frames: [B, pred_len, N, C]
                 pred = predictor.inference(current_history)
                 pred_frames_list.append(pred)
 
-                # Update history: shift by pred_len and append predictions
-                if current_history.shape[1] > pred_len:
-                    current_history = torch.cat([
-                        current_history[:, pred_len:, :, :],
-                        pred
-                    ], dim=1)
-                else:
-                    current_history = pred[:, -history_len:, :, :]
+                # Keep exactly the latest history_len frames, even when pred_len >= history_len.
+                current_history = torch.cat([current_history, pred], dim=1)[:, -history_len:]
 
             # Concatenate all predictions for this offset: [B, >=num_pred_frames_needed, N, C]
             all_preds_for_offset = torch.cat(pred_frames_list, dim=1)
@@ -471,7 +479,7 @@ def run(cfg):
 
         # Save rollout data
         embedding_path = Path(cfg.embedding_dir)
-        rollout_filename = f"rollout_{str(embedding_path.name)[:-4]}_lr{cfg.predictor_lr}_mask{cfg.num_masked_slots}.pkl"
+        rollout_filename = f"rollout_{str(embedding_path.name)[:-4]}_lr{cfg.predictor_lr}_mask{predictor_for_rollout.num_masked_slots}.pkl"
         rollout_path = embedding_path.parent / rollout_filename
 
         with open(rollout_path, "wb") as f:
@@ -603,7 +611,7 @@ def run(cfg):
 
         # Save rollout data
         embedding_path = Path(cfg.embedding_dir)
-        rollout_filename = f"rollout_{str(embedding_path.name)[:-4]}_lr{cfg.predictor_lr}_mask{cfg.num_masked_slots}.pkl"
+        rollout_filename = f"rollout_{str(embedding_path.name)[:-4]}_lr{cfg.predictor_lr}_mask{predictor_for_rollout.num_masked_slots}.pkl"
         rollout_path = embedding_path.parent / rollout_filename
 
         with open(rollout_path, "wb") as f:

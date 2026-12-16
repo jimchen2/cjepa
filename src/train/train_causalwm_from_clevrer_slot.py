@@ -147,11 +147,13 @@ def _get_causal_cfg(cfg):
     return OmegaConf.to_container(raw, resolve=True) if OmegaConf.is_config(raw) else dict(raw)
 
 
-def _build_rollout_filename(embedding_path, cfg):
+def _build_rollout_filename(embedding_path, cfg, predictor=None):
     """Preserve legacy rollout filename for default mode; tag causal/mask variants uniquely."""
     causal_cfg = _get_causal_cfg(cfg)
     mask_mode = causal_cfg.get("mask_mode", "fixed")
-    mask_ratio = causal_cfg.get("mask_ratio", None)
+    mask_ratio = cfg.get("mask_ratio", None)
+    if mask_ratio is None:
+        mask_ratio = causal_cfg.get("mask_ratio", None)
     attn_mask_mode = causal_cfg.get("attn_mask_mode", "none")
     reveal_frames = int(causal_cfg.get("child_reveal_frames", 0) or 0)
     reveal_prob = float(causal_cfg.get("child_reveal_prob", 0.0) or 0.0)
@@ -159,7 +161,8 @@ def _build_rollout_filename(embedding_path, cfg):
     partial_frac = float(causal_cfg.get("partial_child_fraction", 1.0))
 
     stem = embedding_path.stem
-    base = f"rollout_{stem}_lr{cfg.predictor_lr}_mask{cfg.num_masked_slots}"
+    mask_count = predictor.num_masked_slots if predictor is not None else cfg.num_masked_slots
+    base = f"rollout_{stem}_lr{cfg.predictor_lr}_mask{mask_count}"
 
     is_legacy = (
         mask_mode == "fixed"
@@ -273,8 +276,10 @@ def get_world_model(cfg):
         dim_head=cfg.predictor.get("dim_head", 64),
         mlp_dim=cfg.predictor.get("mlp_dim", 2048),
         dropout=cfg.predictor.get("dropout", 0.1),
-        mask_mode=causal_cfg.get("mask_mode", "fixed"),
-        mask_ratio=causal_cfg.get("mask_ratio", None),
+        mask_mode=causal_cfg.get("mask_mode", "per_sample"),
+        mask_ratio=(cfg.get("mask_ratio", None) if cfg.get("mask_ratio", None) is not None
+                    else causal_cfg.get("mask_ratio", None)),
+        legacy_shared_mask=cfg.get("legacy_shared_mask", False),
         min_visible_slots=causal_cfg.get("min_visible_slots", 1),
         parent_slots=parse_int_list(causal_cfg.get("parent_slots", None)),
         child_slots=parse_int_list(causal_cfg.get("child_slots", None)),
@@ -323,7 +328,7 @@ def compute_loss(predictor, batch, cfg, device, inference=False):
 
     masked_w = float(causal_cfg.get("masked_history_loss_weight", 1.0))
     future_w = float(causal_cfg.get("future_loss_weight", 1.0))
-    exclude_t0 = bool(causal_cfg.get("exclude_t0_from_masked_loss", True))
+    exclude_t0 = bool(causal_cfg.get("exclude_t0_from_masked_loss", True)) and not cfg.get("legacy_include_anchor_loss", False)
 
     # Forward pass
     if inference:
@@ -435,6 +440,11 @@ def rollout_video_slots(predictor, pre_slots, cfg, device, batch_size=None, caus
     predictor.eval()
     history_len = cfg.dinowm.history_size
     frameskip = cfg.frameskip
+    pred_len = cfg.dinowm.num_preds
+    if frameskip <= 0 or pred_len <= 0 or history_len <= 0:
+        raise ValueError("frameskip, history_size and num_preds must be positive")
+    if history_len * frameskip > OBS_FRAMES:
+        raise ValueError("not enough observed frames for the requested history and frameskip")
 
     # Default batch size: number of available GPUs
     if batch_size is None:
@@ -489,26 +499,25 @@ def rollout_video_slots(predictor, pre_slots, cfg, device, batch_size=None, caus
             history = extended_slots[:, history_indices, :, :]  # [B, history_len, N, C]
 
             # Calculate how many autoregressive frames are needed
-            num_pred_frames_needed = (frames_to_predict + frameskip - 1) // frameskip
+            legacy_loop = cfg.rollout.get("legacy_rollout_loop", False)
+            num_pred_frames_needed = ((frames_to_predict + frameskip - 1) // frameskip
+                                      if legacy_loop else
+                                      max(0, (frames_to_predict - off_idx + frameskip - 1) // frameskip))
+            if not num_pred_frames_needed:
+                all_pred_slots.append(extended_slots[:, :0])
+                continue
 
             pred_frames_list = []
             predicted_count = 0
             current_history = history
 
-            while predicted_count < num_pred_frames_needed:
+            while (len(pred_frames_list) if legacy_loop else predicted_count) < num_pred_frames_needed:
                 # Predict next pred_len frames: [B, pred_len, N, C]
                 pred = predictor.inference(current_history, causal_adj=batch_causal_adj)
                 pred_frames_list.append(pred)
                 predicted_count += pred.shape[1]
 
-                # Update history: shift by pred_len and append predictions
-                if current_history.shape[1] > pred.shape[1]:
-                    current_history = torch.cat([
-                        current_history[:, pred.shape[1]:, :, :],
-                        pred
-                    ], dim=1)
-                else:
-                    current_history = pred[:, -history_len:, :, :]
+                current_history = torch.cat([current_history, pred], dim=1)[:, -history_len:]
 
             # Concatenate all predictions for this offset: [B, >=num_pred_frames_needed, N, C]
             all_preds_for_offset = torch.cat(pred_frames_list, dim=1)
@@ -623,7 +632,7 @@ def run(cfg):
 
         # Save rollout data
         embedding_path = Path(cfg.embedding_dir)
-        rollout_filename = _build_rollout_filename(embedding_path, cfg)
+        rollout_filename = _build_rollout_filename(embedding_path, cfg, predictor_for_rollout)
         rollout_path = embedding_path.parent / rollout_filename
 
         with open(rollout_path, "wb") as f:
@@ -769,7 +778,7 @@ def run(cfg):
 
         # Save rollout data
         embedding_path = Path(cfg.embedding_dir)
-        rollout_filename = _build_rollout_filename(embedding_path, cfg)
+        rollout_filename = _build_rollout_filename(embedding_path, cfg, predictor_for_rollout)
         rollout_path = embedding_path.parent / rollout_filename
 
         with open(rollout_path, "wb") as f:

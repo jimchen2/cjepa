@@ -13,6 +13,7 @@ from torch.utils.data import Dataset, DataLoader
 from loguru import logger as logging
 from omegaconf import OmegaConf
 from torch.nn import functional as F
+from src.masking import masked_history_loss
 from einops import rearrange, repeat
 from torch.utils.data import DataLoader
 from transformers import AutoModel
@@ -160,7 +161,7 @@ def get_world_model(cfg):
         use_hungarian = cfg.get("use_hungarian_matching", False)
         hungarian_cost_type = cfg.get("hungarian_cost_type", "mse")
         
-        if len(pred_output[1]) > 0:  # mask_indices available
+        if pred_output[1].numel() > 0:  # mask_indices available
             pred_embedding, mask_indices = pred_output
             target_embedding = embedding[:, cfg.dinowm.history_size:cfg.dinowm.history_size + cfg.dinowm.num_preds, :, :]
             
@@ -169,9 +170,9 @@ def get_world_model(cfg):
             
             # Loss on masked slots in history (no Hungarian matching for history - slots are aligned)
             gt_history = history_embed
-            loss_masked_history = F.mse_loss(
-                pred_history[:, :, mask_indices,  :],          #  action/proprio slots already excluded
-                gt_history[:, :, mask_indices,  :].detach()    #  action/proprio slots already excluded when selecting mask_indices
+            loss_masked_history = masked_history_loss(
+                pred_history[..., :], gt_history[..., :], mask_indices,
+                include_anchor=cfg.get("legacy_include_anchor_loss", False),
             )
 
             if use_hungarian:
@@ -307,7 +308,9 @@ def get_world_model(cfg):
         slot_dim=embedding_dim,  # 64 or higher if action/proprio included
         history_frames=cfg.dinowm.history_size,  # T: history length
         pred_frames=cfg.dinowm.num_preds,  # number of future frames to predict
-        num_masked_slots=cfg.get("num_masked_slots", 2),  # M: number of slots to mask
+        num_masked_slots=cfg.get("num_masked_slots", 2),
+        mask_ratio=cfg.get("mask_ratio", None),
+        legacy_shared_mask=cfg.get("legacy_shared_mask", False),  # M: number of slots to mask
         seed=cfg.seed,  # for reproducible masking
         depth=cfg.predictor.get("depth", 6),
         heads=cfg.predictor.get("heads", 16),

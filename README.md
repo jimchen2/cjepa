@@ -112,6 +112,26 @@ Use this only if you want to extract slots by yourself. If you are using pre-ext
 
 Use scripts below. You can change the config file and the checkpoint path to run with different settings. For example, you can change `num_masked_slots` to control how many slots are masked.
 
+Masking is sampled independently per example and changes on each forward pass, using
+`seed` for reproducibility. Set `mask_ratio` to override `num_masked_slots`: use a
+fraction such as `0.5`, a percentage such as `50`, or a quoted percentage such as
+`"50%"`. Numeric `1` means 100%; use `"1%"` for one percent. The number of slots
+is rounded to the nearest integer (half up), and action/proprioception slots are
+excluded from the eligible count. A zero count is supported. Masked-history loss
+supervises only masked slots after the visible anchor at `t=0`.
+
+For reproducing older runs, set `legacy_shared_mask=true` for the old fixed,
+batch-shared mask and `legacy_include_anchor_loss=true` to include `t=0` in the
+history loss. The CLEVRER and PHYRE configs also offer
+`rollout.legacy_rollout_loop=true` to restore the old chunk-count rollout loop.
+The CLEVRER config also supports `causal.mask_mode` for graph-aware or
+Bernoulli masking; `legacy_shared_mask` and count-rounding apply to its default
+`per_sample` mode. `causal.mask_ratio` can configure other causal modes; a
+non-null top-level `mask_ratio` takes precedence. The masking RNG state is not
+included in model `state_dict` checkpoints; a
+weights-only resume starts its sequence again from `seed`.
+
+
 ```sh
 sh script/clevrer/train_cjepa_from_slot.sh
 sh script/pusht/train_cjepa_from_slot.sh 
