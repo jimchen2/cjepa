@@ -59,6 +59,10 @@ class MaskingTests(unittest.TestCase):
         self.assertEqual(pred.grad[:, 0].abs().sum().item(), 0)
         self.assertEqual(masked_history_loss(pred[:, :1], target[:, :1], indices).item(), 0)
         self.assertEqual(masked_history_loss(pred, target, indices[:, :0]).item(), 0)
+        grid = torch.tensor([[[False, False, False], [True, False, False]],
+                             [[False, False, False], [False, True, False]]])
+        self.assertEqual(masked_history_loss(pred, target, grid).item(), 10)
+        self.assertEqual(masked_history_loss(pred, target, torch.zeros_like(grid)).item(), 0)
 
 
 class RolloutTests(unittest.TestCase):
@@ -74,7 +78,7 @@ class RolloutTests(unittest.TestCase):
             class Predictor:
                 def __init__(self): self.calls = 0
                 def eval(self): pass
-                def inference(self, history):
+                def inference(self, history, **kwargs):
                     self.calls += 1
                     return torch.stack([history[:, -1] + 1, history[:, -1] + 2], dim=1)
             for legacy, calls in ((False, 3), (True, 6)):

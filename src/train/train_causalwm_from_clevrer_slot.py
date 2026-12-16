@@ -14,10 +14,14 @@ from torch.utils.data import DataLoader, DistributedSampler
 from loguru import logger as logging
 from omegaconf import OmegaConf
 from torch.nn import functional as F
-from src.masking import masked_history_loss
 from tqdm import tqdm
 import wandb
 from src.cjepa_predictor import MaskedSlotPredictor
+from src.custom_codes.causal_graph_utils import (
+    load_causal_roles,
+    lookup_causal_adj,
+    parse_int_list,
+)
 
 import pickle as pkl
 import numpy as np
@@ -56,20 +60,34 @@ def is_main_process(rank):
 
 class ClevrerSlotDataset(torch.utils.data.Dataset):
     """
-    Dataset for pre-extracted slot embeddings from CLEVRER videos.
+    Dataset for pre-extracted slot embeddings from CLEVRER / Pendulum videos.
 
     Args:
         data: Dict mapping video names to slot tensors, e.g., {'0_pixels.mp4': slots, ...}
               where each slots tensor has shape [num_frames, num_slots, slot_dim] (e.g., [128, 7, 128])
         split: 'train' or 'val'
+        causal_roles: Optional dict mapping video keys to bool adjacency matrices (S, S)
+                      where adj[parent, child] = True.
+        num_slots: Optional slot count fallback when causal_roles is enabled.
     """
-    def __init__(self, data, split, history_size, num_preds, frameskip=1):
+    def __init__(
+        self,
+        data,
+        split,
+        history_size,
+        num_preds,
+        frameskip=1,
+        causal_roles=None,
+        num_slots=None,
+    ):
         super().__init__()
         self.data = data  # {'0_pixels.mp4': [128, 7, 128], ...}
         self.split = split
         self.history_size = history_size
         self.num_preds = num_preds
         self.frameskip = frameskip
+        self.causal_roles = causal_roles
+        self.num_slots = num_slots
 
         # Total number of frames needed per clip (before frameskip)
         self.num_steps = history_size + num_preds
@@ -78,10 +96,20 @@ class ClevrerSlotDataset(torch.utils.data.Dataset):
         # Build index mapping: list of (video_key, start_frame) tuples
         self.video_keys = list(self.data.keys())
         self.samples = []  # List of (video_key, start_frame) for each valid sample
+        self.video_adj = {}
+        self.num_matched_roles = 0
 
         for video_key in self.video_keys:
             slots = self.data[video_key]
             num_frames = slots.shape[0]
+            if self.causal_roles is not None:
+                adj = lookup_causal_adj(self.causal_roles, video_key)
+                if adj is not None:
+                    self.video_adj[video_key] = adj
+                    self.num_matched_roles += 1
+                else:
+                    s_count = self.num_slots if self.num_slots is not None else slots.shape[1]
+                    self.video_adj[video_key] = np.zeros((s_count, s_count), dtype=bool)
 
             # Number of valid starting positions for this video
             # Can start from 0 to (num_frames - clip_len) inclusive
@@ -105,7 +133,59 @@ class ClevrerSlotDataset(torch.utils.data.Dataset):
         if not isinstance(clip_slots, torch.Tensor):
             clip_slots = torch.tensor(clip_slots, dtype=torch.float32)
 
-        return {"embed": clip_slots}  # [history_size + num_preds, num_slots, slot_dim]
+        item = {"embed": clip_slots}  # [history_size + num_preds, num_slots, slot_dim]
+        if self.causal_roles is not None:
+            item["causal_adj"] = torch.from_numpy(self.video_adj[video_key]).bool()
+        return item
+
+
+def _get_causal_cfg(cfg):
+    """Return causal config dict safely even if older YAML configs omit the section."""
+    raw = cfg.get("causal", None)
+    if raw is None:
+        return {}
+    return OmegaConf.to_container(raw, resolve=True) if OmegaConf.is_config(raw) else dict(raw)
+
+
+def _build_rollout_filename(embedding_path, cfg, predictor=None):
+    """Preserve legacy rollout filename for default mode; tag causal/mask variants uniquely."""
+    causal_cfg = _get_causal_cfg(cfg)
+    mask_mode = causal_cfg.get("mask_mode", "fixed")
+    mask_ratio = cfg.get("mask_ratio", None)
+    if mask_ratio is None:
+        mask_ratio = causal_cfg.get("mask_ratio", None)
+    attn_mask_mode = causal_cfg.get("attn_mask_mode", "none")
+    reveal_frames = int(causal_cfg.get("child_reveal_frames", 0) or 0)
+    reveal_prob = float(causal_cfg.get("child_reveal_prob", 0.0) or 0.0)
+    reveal_mode = causal_cfg.get("child_reveal_mode", "random")
+    partial_frac = float(causal_cfg.get("partial_child_fraction", 1.0))
+
+    stem = embedding_path.stem
+    mask_count = predictor.num_masked_slots if predictor is not None else cfg.num_masked_slots
+    base = f"rollout_{stem}_lr{cfg.predictor_lr}_mask{mask_count}"
+
+    is_legacy = (
+        mask_mode == "fixed"
+        and mask_ratio is None
+        and attn_mask_mode == "none"
+        and reveal_frames == 0
+        and reveal_prob == 0.0
+    )
+    if is_legacy:
+        return f"{base}.pkl"
+
+    tags = [f"mode{mask_mode}"]
+    if mask_ratio is not None:
+        tags.append(f"r{mask_ratio}")
+    if reveal_frames > 0:
+        tags.append(f"revf{reveal_frames}_{reveal_mode}")
+    elif reveal_prob > 0.0:
+        tags.append(f"revp{reveal_prob}")
+    if partial_frac < 1.0 and (reveal_frames > 0 or reveal_prob > 0.0 or mask_mode == "partial_child"):
+        tags.append(f"pcf{partial_frac}")
+    if attn_mask_mode != "none":
+        tags.append(f"attn{attn_mask_mode}")
+    return f"{base}_{'_'.join(tags)}.pkl"
 
 
 # ============================================================================
@@ -117,12 +197,22 @@ def get_data(cfg, is_ddp, world_size, rank):
     with open(cfg.embedding_dir, "rb") as f:
         data = pkl.load(f)  # data is slot embedding, shape of frame x num_slots x slot_dim per video
 
+    causal_cfg = _get_causal_cfg(cfg)
+    causal_roles = None
+    roles_path = causal_cfg.get("causal_roles_path", None)
+    if roles_path:
+        causal_roles = load_causal_roles(roles_path, cfg.videosaur.NUM_SLOTS)
+        if is_main_process(rank):
+            logging.info(f"Loaded per-video causal roles for {len(causal_roles)} videos from {roles_path}")
+
     train_dataset = ClevrerSlotDataset(
         data=data["train"],
         split="train",
         history_size=cfg.dinowm.history_size,
         num_preds=cfg.dinowm.num_preds,
-        frameskip=cfg.frameskip
+        frameskip=cfg.frameskip,
+        causal_roles=causal_roles,
+        num_slots=cfg.videosaur.NUM_SLOTS,
     )
 
     val_dataset = ClevrerSlotDataset(
@@ -130,8 +220,16 @@ def get_data(cfg, is_ddp, world_size, rank):
         split="val",
         history_size=cfg.dinowm.history_size,
         num_preds=cfg.dinowm.num_preds,
-        frameskip=cfg.frameskip
+        frameskip=cfg.frameskip,
+        causal_roles=causal_roles,
+        num_slots=cfg.videosaur.NUM_SLOTS,
     )
+
+    if causal_roles is not None and is_main_process(rank):
+        logging.info(
+            f"Causal roles matched {train_dataset.num_matched_roles}/{len(train_dataset.video_keys)} train videos "
+            f"and {val_dataset.num_matched_roles}/{len(val_dataset.video_keys)} val videos"
+        )
 
     # Setup samplers for DDP
     train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True) if is_ddp else None
@@ -156,29 +254,43 @@ def get_data(cfg, is_ddp, world_size, rank):
         drop_last=False,
     )
 
-    return train_loader, val_loader, data, train_sampler
+    return train_loader, val_loader, data, train_sampler, causal_roles
 
 
 # ============================================================================
 # Model Architecture
 # ============================================================================
 def get_world_model(cfg):
-    """Build world model: masked slot predictor."""
+    """Build world model: masked slot predictor (with optional causal/parent-child masking)."""
+    causal_cfg = _get_causal_cfg(cfg)
 
     return MaskedSlotPredictor(
         num_slots=cfg.videosaur.NUM_SLOTS,  # S: number of slots
         slot_dim=cfg.videosaur.SLOT_DIM,  # 64 or higher if action/proprio included
         history_frames=cfg.dinowm.history_size,  # T: history length
         pred_frames=cfg.dinowm.num_preds,  # number of future frames to predict
-        num_masked_slots=cfg.get("num_masked_slots", 2),
-        mask_ratio=cfg.get("mask_ratio", None),
-        legacy_shared_mask=cfg.get("legacy_shared_mask", False),  # M: number of slots to mask
-        seed=cfg.seed,  # for reproducible masking
+        num_masked_slots=cfg.get("num_masked_slots", 2),  # M: number of slots to mask (or None with mask_ratio)
+        seed=cfg.seed,  # for reproducible legacy fixed masking
         depth=cfg.predictor.get("depth", 6),
         heads=cfg.predictor.get("heads", 16),
         dim_head=cfg.predictor.get("dim_head", 64),
         mlp_dim=cfg.predictor.get("mlp_dim", 2048),
         dropout=cfg.predictor.get("dropout", 0.1),
+        mask_mode=causal_cfg.get("mask_mode", "per_sample"),
+        mask_ratio=(cfg.get("mask_ratio", None) if cfg.get("mask_ratio", None) is not None
+                    else causal_cfg.get("mask_ratio", None)),
+        legacy_shared_mask=cfg.get("legacy_shared_mask", False),
+        min_visible_slots=causal_cfg.get("min_visible_slots", 1),
+        parent_slots=parse_int_list(causal_cfg.get("parent_slots", None)),
+        child_slots=parse_int_list(causal_cfg.get("child_slots", None)),
+        causal_adj=causal_cfg.get("causal_adj", None),
+        child_reveal_frames=causal_cfg.get("child_reveal_frames", 0),
+        child_reveal_prob=causal_cfg.get("child_reveal_prob", 0.0),
+        child_reveal_mode=causal_cfg.get("child_reveal_mode", "random"),
+        partial_child_fraction=causal_cfg.get("partial_child_fraction", 1.0),
+        intervention_frame=causal_cfg.get("intervention_frame", None),
+        attn_mask_mode=causal_cfg.get("attn_mask_mode", "none"),
+        dag_use_ancestors=causal_cfg.get("dag_use_ancestors", False),
     )
 
 
@@ -204,15 +316,23 @@ def setup_wandb(cfg, rank):
 
 def compute_loss(predictor, batch, cfg, device, inference=False):
     """Compute loss for a batch."""
+    causal_cfg = _get_causal_cfg(cfg)
     embed = batch["embed"].to(device)  # (B, T, S, D)
+    causal_adj = batch.get("causal_adj", None)
+    if causal_adj is not None:
+        causal_adj = causal_adj.to(device)
 
     # Split into history and target
     history = embed[:, :cfg.dinowm.history_size, :, :]  # (B, history_size, S, D)
     target = embed[:, cfg.dinowm.history_size:cfg.dinowm.history_size + cfg.dinowm.num_preds, :, :]  # (B, num_preds, S, D)
 
+    masked_w = float(causal_cfg.get("masked_history_loss_weight", 1.0))
+    future_w = float(causal_cfg.get("future_loss_weight", 1.0))
+    exclude_t0 = bool(causal_cfg.get("exclude_t0_from_masked_loss", True)) and not cfg.get("legacy_include_anchor_loss", False)
+
     # Forward pass
     if inference:
-        pred_output = predictor.inference(history) # only future prediction
+        pred_output = predictor.inference(history, causal_adj=causal_adj)  # only future prediction
         # Loss on future prediction
         loss_future = F.mse_loss(pred_output, target.detach())
 
@@ -221,14 +341,16 @@ def compute_loss(predictor, batch, cfg, device, inference=False):
 
         loss_masked_history = torch.tensor(0.0, device=device)
         losses["loss_masked_history"] = loss_masked_history
+        losses["mask_fraction"] = torch.tensor(0.0, device=device)
 
         # Total loss
-        total_loss = loss_masked_history + loss_future
+        total_loss = masked_w * loss_masked_history + future_w * loss_future
         losses["loss"] = total_loss
         
     else:
-        pred_output = predictor(history)
-        pred_embedding, mask_indices = pred_output
+        pred_embedding, history_mask = predictor(
+            history, causal_adj=causal_adj, return_mask_grid=True
+        )
 
         # pred_embedding: (B, history_size + num_preds, S, D)
         pred_history = pred_embedding[:, :cfg.dinowm.history_size, :, :]
@@ -236,23 +358,28 @@ def compute_loss(predictor, batch, cfg, device, inference=False):
 
         losses = {}
 
-        if mask_indices.numel() > 0:
-            # Loss on masked slots in history
-            loss_masked_history = masked_history_loss(
-                pred_history[..., :], history[..., :], mask_indices,
-                include_anchor=cfg.get("legacy_include_anchor_loss", False),
+        # history_mask: (B, history_size, S) bool (True = masked position; t=0 is False)
+        loss_mask = history_mask
+        if not exclude_t0 and history_mask.shape[1] > 1:
+            loss_mask = history_mask.clone()
+            loss_mask[:, 0, :] = history_mask.any(dim=1)
+
+        if loss_mask.any():
+            sq_err = (pred_history - history.detach()) ** 2
+            loss_masked_history = (sq_err * loss_mask.unsqueeze(-1)).sum() / (
+                loss_mask.sum() * history.shape[-1]
             )
-            losses["loss_masked_history"] = loss_masked_history
         else:
             loss_masked_history = torch.tensor(0.0, device=device)
-            losses["loss_masked_history"] = loss_masked_history
+        losses["loss_masked_history"] = loss_masked_history
+        losses["mask_fraction"] = loss_mask.float().mean().detach()
 
         # Loss on future prediction
         loss_future = F.mse_loss(pred_future, target.detach())
         losses["loss_future"] = loss_future
 
         # Total loss
-        total_loss = loss_masked_history + loss_future
+        total_loss = masked_w * loss_masked_history + future_w * loss_future
         losses["loss"] = total_loss
 
     return losses
@@ -295,24 +422,25 @@ def validate(predictor, val_loader, cfg, device, world_size):
 
 
 @torch.no_grad()
-def rollout_video_slots(predictor, pre_slots, cfg, device, batch_size=None):
+def rollout_video_slots(predictor, pre_slots, cfg, device, batch_size=None, causal_roles=None):
     """
-    Rollout slots from OBS_FRAMES (128) to TARGET_LEN (160) using autoregressive prediction.
+    Rollout slots from OBS_FRAMES (default 128) to TARGET_LEN (160) using autoregressive prediction.
 
     Args:
         predictor: MaskedSlotPredictor model
-        pre_slots: Dict of {video_key: slots} where slots is [128, num_slots, slot_dim]
+        pre_slots: Dict of {video_key: slots} where slots is [OBS_FRAMES, num_slots, slot_dim]
         cfg: Config with history_size, num_preds, frameskip
         device: torch device
         batch_size: Batch size for rollout. If None, uses number of GPUs.
+        causal_roles: Optional dict mapping video keys to bool adjacency matrices (S, S).
 
     Returns:
-        Dict of {video_key: extended_slots} where extended_slots is [160, num_slots, slot_dim]
+        Dict of {video_key: extended_slots} where extended_slots is [TARGET_LEN, num_slots, slot_dim]
     """
     predictor.eval()
     history_len = cfg.dinowm.history_size
-    pred_len = cfg.dinowm.num_preds
     frameskip = cfg.frameskip
+    pred_len = cfg.dinowm.num_preds
     if frameskip <= 0 or pred_len <= 0 or history_len <= 0:
         raise ValueError("frameskip, history_size and num_preds must be positive")
     if history_len * frameskip > OBS_FRAMES:
@@ -333,22 +461,31 @@ def rollout_video_slots(predictor, pre_slots, cfg, device, batch_size=None):
 
         # Load and stack slots for this batch
         batch_slots_list = []
+        batch_adj_list = [] if causal_roles is not None else None
         for fn in batch_fns:
-            slots = pre_slots[fn]  # [128, num_slots, slot_dim]
+            slots = pre_slots[fn]  # [OBS_FRAMES, num_slots, slot_dim]
             if isinstance(slots, np.ndarray):
                 slots = torch.from_numpy(slots)
             batch_slots_list.append(slots.float())
+            if batch_adj_list is not None:
+                adj = lookup_causal_adj(causal_roles, fn)
+                if adj is None:
+                    adj = np.zeros((slots.shape[1], slots.shape[1]), dtype=bool)
+                batch_adj_list.append(torch.from_numpy(adj).bool())
 
-        # Stack to [B, 128, N, C]
+        # Stack to [B, OBS_FRAMES, N, C]
         batch_slots = torch.stack(batch_slots_list, dim=0).to(device)
+        batch_causal_adj = (
+            torch.stack(batch_adj_list, dim=0).to(device) if batch_adj_list is not None else None
+        )
         num_slots, slot_dim = batch_slots.shape[2], batch_slots.shape[3]
 
-        # Pad to target length: [B, 160, N, C]
+        # Pad to target length: [B, TARGET_LEN, N, C]
         extended_slots = torch.zeros(current_bs, TARGET_LEN, num_slots, slot_dim, device=device)
         extended_slots[:, :OBS_FRAMES, :, :] = batch_slots
 
         # For models trained with frameskip, we need to handle multiple offset sequences
-        frames_to_predict = TARGET_LEN - OBS_FRAMES  # 32 frames to predict
+        frames_to_predict = TARGET_LEN - OBS_FRAMES
 
         # For each offset in [0, frameskip), we predict a sequence
         all_pred_slots = []
@@ -361,7 +498,7 @@ def rollout_video_slots(predictor, pre_slots, cfg, device, batch_size=None):
             history_indices = list(range(start, OBS_FRAMES, frameskip))
             history = extended_slots[:, history_indices, :, :]  # [B, history_len, N, C]
 
-            # Calculate how many autoregressive steps needed
+            # Calculate how many autoregressive frames are needed
             legacy_loop = cfg.rollout.get("legacy_rollout_loop", False)
             num_pred_frames_needed = ((frames_to_predict + frameskip - 1) // frameskip
                                       if legacy_loop else
@@ -371,15 +508,15 @@ def rollout_video_slots(predictor, pre_slots, cfg, device, batch_size=None):
                 continue
 
             pred_frames_list = []
+            predicted_count = 0
             current_history = history
 
-            while (len(pred_frames_list) if legacy_loop
-                   else sum(chunk.shape[1] for chunk in pred_frames_list)) < num_pred_frames_needed:
+            while (len(pred_frames_list) if legacy_loop else predicted_count) < num_pred_frames_needed:
                 # Predict next pred_len frames: [B, pred_len, N, C]
-                pred = predictor.inference(current_history)
+                pred = predictor.inference(current_history, causal_adj=batch_causal_adj)
                 pred_frames_list.append(pred)
+                predicted_count += pred.shape[1]
 
-                # Keep exactly the latest history_len frames, even when pred_len >= history_len.
                 current_history = torch.cat([current_history, pred], dim=1)[:, -history_len:]
 
             # Concatenate all predictions for this offset: [B, >=num_pred_frames_needed, N, C]
@@ -426,10 +563,21 @@ def run(cfg):
     wandb_logger = setup_wandb(cfg, rank)
 
     # Get data
-    train_loader, val_loader, data, train_sampler = get_data(cfg, is_ddp, world_size, rank)
+    train_loader, val_loader, data, train_sampler, causal_roles = get_data(cfg, is_ddp, world_size, rank)
 
     if is_main_process(rank):
+        causal_cfg = _get_causal_cfg(cfg)
         logging.info(f"Train samples: {len(train_loader.dataset)}, Val samples: {len(val_loader.dataset)}")
+        logging.info(
+            f"Masking config: mode={causal_cfg.get('mask_mode', 'fixed')}, "
+            f"num_masked_slots={cfg.get('num_masked_slots', 2)}, "
+            f"mask_ratio={causal_cfg.get('mask_ratio', None)}, "
+            f"attn_mask_mode={causal_cfg.get('attn_mask_mode', 'none')}, "
+            f"parent_slots={causal_cfg.get('parent_slots', None)}, "
+            f"child_slots={causal_cfg.get('child_slots', None)}, "
+            f"child_reveal_frames={causal_cfg.get('child_reveal_frames', 0)}, "
+            f"child_reveal_prob={causal_cfg.get('child_reveal_prob', 0.0)}"
+        )
 
     # Build model
     predictor = get_world_model(cfg).to(device)
@@ -458,7 +606,7 @@ def run(cfg):
             logging.info(f"Loaded checkpoint from {checkpoint_path} for rollout only.")
 
         # Rollout slots
-        logging.info("Starting slot rollout (128 -> 160 frames)...")
+        logging.info(f"Starting slot rollout ({OBS_FRAMES} -> {TARGET_LEN} frames)...")
 
         # Use the model without DDP wrapper for inference
         predictor_for_rollout = predictor.module if is_ddp else predictor
@@ -473,13 +621,18 @@ def run(cfg):
 
             logging.info(f"Processing {split} split...")
             rollout_data[split] = rollout_video_slots(
-                predictor_for_rollout, data[split], cfg, device, batch_size=cfg.rollout.get("rollout_batch_size", None)
+                predictor_for_rollout,
+                data[split],
+                cfg,
+                device,
+                batch_size=cfg.rollout.get("rollout_batch_size", None),
+                causal_roles=causal_roles,
             )
             logging.info(f"Finished {split}: {len(rollout_data[split])} videos")
 
         # Save rollout data
         embedding_path = Path(cfg.embedding_dir)
-        rollout_filename = f"rollout_{str(embedding_path.name)[:-4]}_lr{cfg.predictor_lr}_mask{predictor_for_rollout.num_masked_slots}.pkl"
+        rollout_filename = _build_rollout_filename(embedding_path, cfg, predictor_for_rollout)
         rollout_path = embedding_path.parent / rollout_filename
 
         with open(rollout_path, "wb") as f:
@@ -508,6 +661,7 @@ def run(cfg):
         epoch_loss = 0.0
         epoch_loss_future = 0.0
         epoch_loss_masked = 0.0
+        epoch_mask_frac = 0.0
         num_batches = 0
 
         pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}", disable=not is_main_process(rank))
@@ -528,6 +682,7 @@ def run(cfg):
             epoch_loss += losses["loss"].item()
             epoch_loss_future += losses["loss_future"].item()
             epoch_loss_masked += losses["loss_masked_history"].item()
+            epoch_mask_frac += losses["mask_fraction"].item()
             num_batches += 1
             global_step += 1
 
@@ -535,6 +690,7 @@ def run(cfg):
             pbar.set_postfix({
                 "loss": f"{losses['loss'].item():.4f}",
                 "future": f"{losses['loss_future'].item():.4f}",
+                "mask%": f"{losses['mask_fraction'].item()*100:.1f}",
             })
 
             # Log to wandb (every N steps)
@@ -543,6 +699,7 @@ def run(cfg):
                     "train/loss": losses["loss"].item(),
                     "train/loss_future": losses["loss_future"].item(),
                     "train/loss_masked_history": losses["loss_masked_history"].item(),
+                    "train/mask_fraction": losses["mask_fraction"].item(),
                     "train/step": global_step,
                     "train/epoch": epoch,
                 })
@@ -551,9 +708,13 @@ def run(cfg):
         avg_train_loss = epoch_loss / max(num_batches, 1)
         avg_train_loss_future = epoch_loss_future / max(num_batches, 1)
         avg_train_loss_masked = epoch_loss_masked / max(num_batches, 1)
+        avg_mask_frac = epoch_mask_frac / max(num_batches, 1)
 
         if is_main_process(rank):
-            logging.info(f"Epoch {epoch+1}: Train Loss: {avg_train_loss:.4f}, Future: {avg_train_loss_future:.4f}, Masked: {avg_train_loss_masked:.4f}")
+            logging.info(
+                f"Epoch {epoch+1}: Train Loss: {avg_train_loss:.4f}, Future: {avg_train_loss_future:.4f}, "
+                f"Masked: {avg_train_loss_masked:.4f}, MaskFrac: {avg_mask_frac:.3f}"
+            )
 
         # Validation
         if (epoch + 1) % log_every_n_epochs == 0:
@@ -571,6 +732,7 @@ def run(cfg):
                         "train/epoch_loss": avg_train_loss,
                         "train/epoch_loss_future": avg_train_loss_future,
                         "train/epoch_loss_masked_history": avg_train_loss_masked,
+                        "train/epoch_mask_fraction": avg_mask_frac,
                         "epoch": epoch + 1,
                     })
 
@@ -590,7 +752,7 @@ def run(cfg):
 
     # Rollout slots (only on main process)
     if cfg.rollout.get("save_rollout", False) and is_main_process(rank):
-        logging.info("Starting slot rollout (128 -> 160 frames)...")
+        logging.info(f"Starting slot rollout ({OBS_FRAMES} -> {TARGET_LEN} frames)...")
 
         # Use the model without DDP wrapper for inference
         predictor_for_rollout = predictor.module if is_ddp else predictor
@@ -605,13 +767,18 @@ def run(cfg):
 
             logging.info(f"Processing {split} split...")
             rollout_data[split] = rollout_video_slots(
-                predictor_for_rollout, data[split], cfg, device, batch_size=cfg.rollout.get("rollout_batch_size", None)
+                predictor_for_rollout,
+                data[split],
+                cfg,
+                device,
+                batch_size=cfg.rollout.get("rollout_batch_size", None),
+                causal_roles=causal_roles,
             )
             logging.info(f"Finished {split}: {len(rollout_data[split])} videos")
 
         # Save rollout data
         embedding_path = Path(cfg.embedding_dir)
-        rollout_filename = f"rollout_{str(embedding_path.name)[:-4]}_lr{cfg.predictor_lr}_mask{predictor_for_rollout.num_masked_slots}.pkl"
+        rollout_filename = _build_rollout_filename(embedding_path, cfg, predictor_for_rollout)
         rollout_path = embedding_path.parent / rollout_filename
 
         with open(rollout_path, "wb") as f:

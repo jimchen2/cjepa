@@ -9,6 +9,14 @@ def masked_history_loss(pred, target, indices, include_anchor=False):
     Accepts both batch-specific (B, M) and legacy shared (M,) indices.
     """
     start = 0 if include_anchor else 1
+    if indices.dtype == torch.bool and indices.ndim == 3:
+        mask = indices.clone()
+        if include_anchor and mask.shape[1] > 1:
+            mask[:, 0] = mask.any(dim=1)
+        mask = mask[:, start:]
+        if not mask.any():
+            return pred.sum() * 0.0
+        return ((pred[:, start:] - target[:, start:].detach()).square() * mask.unsqueeze(-1)).sum() / (mask.sum() * pred.shape[-1])
     if indices.numel() == 0 or pred.shape[1] <= start:
         return pred.sum() * 0.0
     if indices.ndim == 1:

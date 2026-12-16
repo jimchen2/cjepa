@@ -124,7 +124,11 @@ For reproducing older runs, set `legacy_shared_mask=true` for the old fixed,
 batch-shared mask and `legacy_include_anchor_loss=true` to include `t=0` in the
 history loss. The CLEVRER and PHYRE configs also offer
 `rollout.legacy_rollout_loop=true` to restore the old chunk-count rollout loop.
-The masking RNG state is not included in model `state_dict` checkpoints; a
+The CLEVRER config also supports `causal.mask_mode` for graph-aware or
+Bernoulli masking; `legacy_shared_mask` and count-rounding apply to its default
+`per_sample` mode. `causal.mask_ratio` can configure other causal modes; a
+non-null top-level `mask_ratio` takes precedence. The masking RNG state is not
+included in model `state_dict` checkpoints; a
 weights-only resume starts its sequence again from `seed`.
 
 
