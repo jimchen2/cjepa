@@ -55,7 +55,27 @@ dinowm:
   action_embed_dim: 10
 
 # Masked Slot Predictor Configuration
-num_masked_slots: 2  # M: number of slots to mask during training
+num_masked_slots: 2  # M: number of slots to mask during training (integer modes; set null to use mask_ratio)
+
+# Causal / parent-child masking & attention options (defaults preserve legacy behavior)
+causal:
+  mask_mode: fixed                   # fixed | random | ratio | causal_child | causal_parent | causal_pair | partial_child | post_intervention
+  mask_ratio: null                   # Continuous percentage in [0.0, 1.0], e.g. 0.25, 0.4, 0.6 (used by mask_mode=ratio or when num_masked_slots=null)
+  min_visible_slots: 1               # Keep at least this many context slots visible when sampling randomly/by ratio
+  parent_slots: null                 # Global parent slot indices, e.g. [0]
+  child_slots: null                  # Global child slot indices, e.g. [1, 2]
+  causal_adj: null                   # Optional global (S, S) adjacency matrix (adj[parent][child] = 1)
+  causal_roles_path: null            # Optional JSON from scripts/pendulum/infer_causal_slots.py for per-video VideoSAUR roles
+  child_reveal_frames: 0             # Extra history frames (t >= 1) revealed for masked child/target slots ("a little causal knowledge")
+  child_reveal_prob: 0.0             # Per-frame reveal prob in t >= 1 (used when child_reveal_frames == 0)
+  child_reveal_mode: random          # random | early | late
+  partial_child_fraction: 1.0        # Fraction of masked slots that receive revealed causal hint frames (0..1)
+  intervention_frame: null           # For mask_mode=post_intervention: clip frame where masking starts (default: history_size // 2)
+  attn_mask_mode: none               # none | temporal | dag | block_reverse | temporal_dag | temporal_block_reverse
+  dag_use_ancestors: false           # If true, apply transitive closure of causal_adj in DAG/block_reverse attention masks
+  exclude_t0_from_masked_loss: true  # Exclude always-visible t=0 anchor from loss_masked_history
+  masked_history_loss_weight: 1.0
+  future_loss_weight: 1.0
 
 predictor:
   depth: 6
