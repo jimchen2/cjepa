@@ -1,3 +1,9 @@
+# CLEVRER VideoSAUR Pipeline
+
+> **Snapshot:** Content last updated `2026-10-23` at commit `ac5f3ad` (`2026-10-23T00:34:44Z`; first added `73fd3d5` on `2026-10-15`; previously `mystuff/clevrer_README.md`, moved untouched to `mystuff/dump/clevrer_README.md` in `7c73a5f` on `2026-12-02`).
+> - **Later changes that may affect this writeup:**
+>   - The overlay plot script referenced in Step 4 (`mystuff/extraction_reports/clevrer_plot.py`) now lives at `mystuff/debug/extraction_reports/2026-10-15_fa17c2f_clevrer_plot.py`.
+
 ## Output layout
 
 Everything generated below goes under `~/Downloads/clevrer_output/` — nothing is dumped directly in `~/Downloads`:

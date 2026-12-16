@@ -220,7 +220,8 @@ def _tokenize_text(text: str, q_vocab: dict[str, int], pad_num: int) -> tuple[np
     if missing:
         raise KeyError(
             f"OOV question/choice token(s) {missing} in {text!r}. "
-            "Rebuild vocab with all evaluated questions (see mystuff/README.md Step 5.2)."
+            "Rebuild vocab with all evaluated questions "
+            "(see mystuff/debug/06_2026-12-02_94a3956_pendulum_pipeline.md Step 5.2)."
         )
     tokens = [q_vocab[w] for w in words]
     pad_mask = np.ones(pad_num, dtype=bool)
