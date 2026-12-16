@@ -1,3 +1,11 @@
+# Pendulum W&B Log Dump, ALOE VQA, & Detached-Shadow Notes
+
+> **Snapshot:** Content last updated `2026-11-11` at commit `dba42e0` (`2026-11-11T19:36:35Z`; created `27e0b4b`..`386ef80` as `mystuff/README.md`, with the `pendulum_cjepa_6k` detached-shadow section appended in `dba42e0`; moved verbatim to `mystuff/dump/README.md` in `7c73a5f` on `2026-12-02`).
+> - **Archive note:** Preserved verbatim from the original terminal/log dump; a couple of inline Python pastes were already truncated in the original copy-paste.
+> - **Later changes that may affect this writeup:**
+>   - The ALOE setup was superseded by the combined-vocab workflow in [`06_2026-12-02_94a3956_pendulum_pipeline.md`](06_2026-12-02_94a3956_pendulum_pipeline.md) (Step 5).
+>   - PR #3 (`04e593d` / `b5c5ea3` / `87ec970`, `2026-12-16`) changed default C-JEPA masking, masked-history `t=0` loss inclusion, and the multi-frame rollout loop; pass `legacy_shared_mask=true`, `legacy_include_anchor_loss=true`, and `rollout.legacy_rollout_loop=true` to compare against these earlier runs.
+
 wandb leet /home/jichen/Downloads/cjepa/wandb/offline-run-20261111_113727-w8a3kgko
 
 (cjepa) jichen@uark.edu@eecs-s-sail2025:~$ python -c '

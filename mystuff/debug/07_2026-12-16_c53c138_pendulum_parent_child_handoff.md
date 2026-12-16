@@ -1,5 +1,8 @@
 # Pendulum C-JEPA Parent/Child Masking — Handoff
 
+> **Snapshot:** Content written `2026-12-16` at commit `c53c138` (`2026-12-16T20:03:40Z`, merged via PR #5 `e9b30ab` on `2026-12-16`; previously `mystuff/debug/pendulum_parent_child_handoff.md`).
+> - **Commit / checkout note:** The training run documented here was launched from an older local checkout that lacked `scripts/pendulum/infer_causal_slots.py` and the `causal:` block in `configs/config_train_causal_clevrer_slot.yaml`, which is why it used an inline Python fallback and `+causal.*` Hydra overrides. On `main` at `e9b30ab` (after PR #2 `5465468` and PR #3 `04e593d`), both the helper script and the `causal:` YAML keys are present—drop the leading `+` when overriding existing keys (`causal.mask_mode=causal_child`, `"causal.causal_roles_path='${ROLEPATH}'"`) or use `++` to handle both old and new configs.
+
 This is an experiment handoff for continuing the Pendulum C-JEPA parent/child masking run. It records the commands, paths, observed results, and unresolved caveats discussed so far. It is an experiment note, not a claim that the inferred graph is ground-truth causality.
 
 ## Current status (last user report)

@@ -23,7 +23,7 @@ Empirically, C-JEPA leads to consistent gains in visual question answering, with
 * We adopt [original repo here](https://github.com/pairlab/SlotFormer) for SAVi and VQA model for CLEVRER (a.k.a. ALOE).
 
 ## Experiment Notes and Debugging
-Project-specific experiment notes, troubleshooting, and handoffs are collected under [`mystuff/debug/`](mystuff/debug/). For the Pendulum parent/child slot-masking experiment—including inferred role semantics, paths, commands, failure recovery, and current run status—see the [Pendulum C-JEPA parent/child handoff](mystuff/debug/pendulum_parent_child_handoff.md). These notes describe exploratory workflows and should not be treated as validated benchmark results.
+A short summary of exploratory experiment results is in [`mystuff/README.md`](mystuff/README.md). Dated, commit-stamped debug notes, full pipelines, extraction reports, and a compatibility timeline are indexed in [`mystuff/debug/`](mystuff/debug/) ([index](mystuff/debug/README.md)). For the Pendulum parent/child slot-masking experiment—including inferred role semantics, paths, commands, failure recovery, and current run status—see the [Pendulum C-JEPA parent/child handoff](mystuff/debug/07_2026-12-16_c53c138_pendulum_parent_child_handoff.md). These notes describe exploratory workflows and should not be treated as validated benchmark results.
 
 ## Dataset Preparation
 Please refer to [DATASET.md](docs/DATASET.md) for dataset preparation.
