@@ -2,8 +2,6 @@
 
 This guide lets you connect from another machine to a university server that normally accepts SSH only from the university network. A public VPS (such as a small Linode) acts as the intermediary. You do **not** need sudo on the university server.
 
-**Before you start:** Check university policy and obtain any required approval. A reverse tunnel can bypass the network restrictions protecting the server. Don't use this setup if it is prohibited.
-
 **Current setup:** The GPU-to-Linode reverse tunnel is already running. To connect, go directly to [Connect from the laptop](#2-connect-from-the-laptop), or [set up a new trusted temporary server](#3-set-up-a-new-trusted-temporary-server). The tunnel setup instructions below are for recovery or reference; do not start a second tunnel while the existing one is running. This status is based on the user's report, not a live check.
 
 ## How it works
@@ -96,7 +94,7 @@ This example matches the setup tested with the university GPU server and a Linod
 - **Linode:** intermediary at `45.56.74.188`, login `tunnel`.
 - **Laptop/Temp connect server:** machine you are connecting **from**. Each such machine needs access to a GPU login credential; the key on the laptop is not automatically available on a new server.
 
-The existing setup has a key pair on the GPU named `~/.ssh/id_ed25519_cloud_shared` and `.pub`. Its public key is in the GPU account's `~/.ssh/authorized_keys`. Do not generate or overwrite it again. Its **private key** has also been copied to the laptop. Never share the private key in chat or put it in a repository.
+The existing setup has a key pair on the GPU named `~/.ssh/id_ed25519_cloud_shared` and `.pub`. Its public key is in the GPU account's `~/.ssh/authorized_keys`. Do not generate or overwrite it again. Its **private key** has also been copied to the laptop. It is in Google Drive.
 
 ### 1. Keep the reverse tunnel running on the GPU (recovery only)
 
@@ -312,6 +310,3 @@ On the university server, return to the terminal running the tunnel and press `C
 - **University SSH authentication fails:** Check the university username, key, MFA and account policies. Test logging in normally; a tunnel is only a network path.
 - **Host-key warning:** Stop and verify the host key. If you use `127.0.0.1:2222` for multiple tunnels, SSH may remember a different host key under that address. Don't blindly ignore a changed-key warning.
 - **SSH service uses another port:** Change the final `22` in the `-R` argument to the university server's actual SSH port. Keep `2222` as the VPS-side port unless you also change the client commands.
-
-
-The private key is in Google Drive
