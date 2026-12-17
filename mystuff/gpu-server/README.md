@@ -86,9 +86,40 @@ ssh -J VPS_USER@VPS_IP -p 2222 UNIVERSITY_USER@127.0.0.1 \
 
 For unattended jobs, configure appropriately restricted SSH keys on the client and follow your university's rules. MFA or other policy may prevent unattended authentication. Don't copy your university password or private key onto an untrusted machine, and don't expose an unauthenticated command-execution API.
 
+## Multiple people or laptops connecting to the same university server
+
+Only one reverse tunnel is needed for a given university server. The university server starts and keeps that tunnel open to the VPS using one loopback port (for example, `2222`), as in step 1:
+
+```bash
+ssh -N \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:2222:localhost:22 \
+  VPS_USER@VPS_IP
+```
+
+Leave this command running on the university server. It creates a listener on `127.0.0.1:2222` on the VPS and forwards connections through the tunnel to the university server's SSH service on `localhost:22`.
+
+While that tunnel is running, **multiple people or laptops can connect at the same time**. Each person runs this from their own laptop, using their own university username and their own SSH credentials (with SSH access to the VPS):
+
+```bash
+ssh -J VPS_USER@VPS_IP -p 2222 UNIVERSITY_USER@127.0.0.1
+```
+
+All clients use the same VPS address and port `2222`; you do not need to assign a different port or start another reverse tunnel for each person. Each client gets a separate SSH login session to the university server, and university authentication/MFA still applies. The existing reverse tunnel must remain connected for any of those sessions to work. If it disconnects, new connections will fail and active sessions may drop.
+
+The tunnel port is deliberately bound to `127.0.0.1` on the VPS, so clients reach it through SSH on the VPS rather than connecting to a publicly exposed `:2222` port. Do not change the bind address to `0.0.0.0` or open port `2222` in the VPS firewall. Use this only if the university permits this access method.
+
+To check the listener on the VPS while the tunnel is up:
+
+```bash
+ss -ltn | grep '127.0.0.1:2222'
+```
+
 ## Stop the tunnel
 
-On the university server, return to the terminal running the tunnel and press `Ctrl+C`. This disconnects access through the tunnel. If the connection drops unexpectedly, rerun the command in step 1; for a longer-running setup, consider an approved process manager or reconnection tool if available without sudo.
+On the university server, return to the terminal running the tunnel and press `Ctrl+C`. This disconnects the relay for everyone using the tunnel. If the connection drops unexpectedly, rerun the command in step 1; for a longer-running setup, consider an approved process manager or reconnection tool if available without sudo.
 
 ## Troubleshooting
 
