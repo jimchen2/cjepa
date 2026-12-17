@@ -86,6 +86,73 @@ ssh -J VPS_USER@VPS_IP -p 2222 UNIVERSITY_USER@127.0.0.1 \
 
 For unattended jobs, configure appropriately restricted SSH keys on the client and follow your university's rules. MFA or other policy may prevent unattended authentication. Don't copy your university password or private key onto an untrusted machine, and don't expose an unauthenticated command-execution API.
 
+## Example: connect a laptop or temporary server using a shared GPU key
+
+This example matches the setup tested with the university GPU server and a Linode. Use it only with university approval and from machines you trust. The names below distinguish **where each command runs**:
+
+- **GPU:** university server (`eecs-s-sail2025`), university login `jichen@uark.edu`.
+- **Linode:** intermediary at `45.56.74.188`, login `tunnel`.
+- **Laptop/Temp connect server:** machine you are connecting **from**. Each such machine needs access to a GPU login credential; the key on the laptop is not automatically available on a new server.
+
+The existing setup has a key pair on the GPU named `~/.ssh/id_ed25519_cloud_shared` and `.pub`. Its public key is in the GPU account's `~/.ssh/authorized_keys`. Do not generate or overwrite it again. Its **private key** has also been copied to the laptop. Never share the private key in chat or put it in a repository.
+
+### 1. Keep the reverse tunnel running on the GPU
+
+On the **GPU**, start this if it is not already running:
+
+```bash
+ssh -N \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:2222:localhost:22 \
+  tunnel@45.56.74.188
+```
+
+Enter the Linode password. Normally there is no output; leave the command and its session running. If the GPU session hosting the tunnel closes, the tunnel also stops. If that GPU session itself was reached through the same tunnel, it cannot keep the tunnel running after the underlying connection drops; start it from an independently accessible university session or use an approved persistent setup.
+
+### 2. Connect from the laptop
+
+On the **laptop**, where the private key has already been copied:
+
+```bash
+ssh -i ~/.ssh/id_ed25519_cloud_shared -o IdentitiesOnly=yes \
+  -J tunnel@45.56.74.188 -p 2222 \
+  -l 'jichen@uark.edu' 127.0.0.1
+```
+
+Enter the Linode password and, if requested, the key passphrase. The key authenticates to the GPU, so its account password should not be required. The laptop-to-Linode login and GPU login are separate authentications. The connection was successfully tested from the laptop.
+
+### 3. Set up a new trusted temporary server
+
+A new **Temp connect server** does not automatically have the laptop's key. The safer option is to generate a separate key on it and authorize its public key on the GPU; this lets you revoke access for that server independently. For example, on the **Temp connect server**:
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_gpu -C 'temp-server-gpu-access'
+ssh-copy-id -i ~/.ssh/id_ed25519_gpu.pub \
+  -o 'ProxyJump=tunnel@45.56.74.188' \
+  -o 'User=jichen@uark.edu' -p 2222 127.0.0.1
+ssh -i ~/.ssh/id_ed25519_gpu -o IdentitiesOnly=yes \
+  -J tunnel@45.56.74.188 -p 2222 \
+  -l 'jichen@uark.edu' 127.0.0.1
+```
+
+Do not overwrite an existing key. The initial `ssh-copy-id` needs a working tunnel, Linode authentication, and GPU authentication (normally the GPU password). Verify host-key fingerprints through a trusted channel. Remove that server's public-key line from the GPU's `~/.ssh/authorized_keys` when retiring it.
+
+Alternatively, the existing shared private key can be copied to a trusted Temp connect server from the GPU (or securely from the laptop), but this increases exposure. To copy it directly from the GPU, run on the **Temp connect server**, after ensuring the destination file does not exist:
+
+```bash
+mkdir -p ~/.ssh
+chmod 700 ~/.ssh
+scp -o 'ProxyJump=tunnel@45.56.74.188' \
+  -o 'User=jichen@uark.edu' -P 2222 \
+  '127.0.0.1:~/.ssh/id_ed25519_cloud_shared' \
+  ~/.ssh/id_ed25519_cloud_shared
+chmod 600 ~/.ssh/id_ed25519_cloud_shared
+```
+
+This initial copy requires Linode and GPU authentication. Afterwards use the laptop connection command above on the Temp connect server. Multiple machines can connect simultaneously through the one running tunnel. Revoking the shared key on the GPU blocks new key-based logins from **all** machines sharing it; remove its matching public-key line from `authorized_keys` and replace the key if it is compromised. Existing sessions are not automatically terminated. Protect all copies and delete them from retired machines.
+
 ## Multiple people or laptops connecting to the same university server
 
 Only one reverse tunnel is needed for a given university server. The university server starts and keeps that tunnel open to the VPS using one loopback port (for example, `2222`), as in step 1:
