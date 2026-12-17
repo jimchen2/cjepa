@@ -109,7 +109,121 @@ ssh -N \
   tunnel@45.56.74.188
 ```
 
-Enter the Linode password. Normally there is no output; leave the command and its session running. If the GPU session hosting the tunnel closes, the tunnel also stops. If that GPU session itself was reached through the same tunnel, it cannot keep the tunnel running after the underlying connection drops; start it from an independently accessible university session or use an approved persistent setup.
+Enter the Linode password. Normally there is no output. A foreground command like this stops when the GPU session that started it closes, so for normal use run it detached as described in [step 1a](#1a-keep-the-tunnel-running-in-the-background-on-the-gpu).
+
+### 1a. Keep the tunnel running in the background on the GPU
+
+Only the **GPU -> Linode tunnel** needs to be a long-lived background process. The Linode just needs to stay powered on with `sshd` running, and the laptop only needs to run its SSH client while it is actually connected. Closing the laptop session does not stop a detached tunnel on the GPU.
+
+**One-time setup: let the GPU log in to the Linode without a password.** A background `ssh` cannot prompt for the Linode password. On the **GPU**, create a new key for this purpose (do not overwrite `id_ed25519_cloud_shared`):
+
+```bash
+ssh-keygen -t ed25519 -N '' \
+  -f ~/.ssh/id_ed25519_linode_tunnel \
+  -C 'gpu-tunnel-to-linode'
+cat ~/.ssh/id_ed25519_linode_tunnel.pub
+```
+
+Then, on the **Linode** (log in as `tunnel@45.56.74.188` from wherever you can), append that public-key line to the `tunnel` account's `~/.ssh/authorized_keys`:
+
+```bash
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+printf '%s\n' 'PASTE_PUBLIC_KEY_LINE_HERE' >> ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+```
+
+Verify from the **GPU** (should print `ok` and `tunnel` with no password prompt):
+
+```bash
+ssh -i ~/.ssh/id_ed25519_linode_tunnel -o IdentitiesOnly=yes \
+  -o BatchMode=yes tunnel@45.56.74.188 'echo ok; whoami'
+```
+
+**Option A — tmux (simplest).** On the **GPU**, with the key above already working:
+
+```bash
+tmux new -d -s gpu-tunnel \
+  'ssh -N -i ~/.ssh/id_ed25519_linode_tunnel -o IdentitiesOnly=yes -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R 127.0.0.1:2222:localhost:22 tunnel@45.56.74.188'
+```
+
+`-d` starts tmux detached so you do not even have to stay in the session. To watch the log or restart it later: `tmux attach -t gpu-tunnel` (detach with `Ctrl+b` then `d`), `tmux kill-session -t gpu-tunnel`, then rerun the `tmux new -d ...` line.
+
+If key login to the Linode is not set up yet, run the `ssh -N ...` command inside an attached tmux session instead so you can type the password: `tmux new -s gpu-tunnel`, run the command, then detach with `Ctrl+b` then `d`.
+
+To check the tmux tunnel is alive on the **GPU**:
+
+```bash
+tmux ls
+pgrep -af 'ssh -N.*127.0.0.1:2222'
+```
+
+**Option B — `nohup` with auto-reconnect.** On the **GPU**:
+
+```bash
+cat > ~/gpu-tunnel.sh <<'EOF'
+#!/usr/bin/env bash
+# Reverse tunnel: GPU -> Linode 127.0.0.1:2222 -> GPU localhost:22
+while true; do
+  echo "[$(date -Is)] starting tunnel"
+  ssh -N \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=3 \
+    -o BatchMode=yes \
+    -o IdentitiesOnly=yes \
+    -i "$HOME/.ssh/id_ed25519_linode_tunnel" \
+    -R 127.0.0.1:2222:localhost:22 \
+    tunnel@45.56.74.188
+  echo "[$(date -Is)] tunnel exited (status $?); retrying in 10s"
+  sleep 10
+done
+EOF
+chmod 700 ~/gpu-tunnel.sh
+nohup ~/gpu-tunnel.sh >> ~/gpu-tunnel.log 2>&1 < /dev/null &
+disown
+```
+
+`nohup` plus `disown` keeps the loop alive after the SSH session closes, and the loop reconnects if the link drops. **Verify the key login test above first:** if authentication fails, `BatchMode=yes` makes the loop retry every 10 seconds, which can look like a brute-force attempt and get the GPU IP blocked by fail2ban on the Linode. Stop the loop (`pkill -f gpu-tunnel.sh`) while you fix the key. If `autossh` is installed on the GPU, `nohup autossh -M 0 -N -i "$HOME/.ssh/id_ed25519_linode_tunnel" -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R 127.0.0.1:2222:localhost:22 tunnel@45.56.74.188 >> ~/gpu-tunnel.log 2>&1 < /dev/null &` is an equivalent single-command alternative.
+
+A one-off variant of the foreground command that detaches immediately is `ssh -fN ...` (it prompts for the password first, then backgrounds). It does not auto-reconnect, so prefer Option A or B.
+
+**Verify the background tunnel:**
+
+On the **GPU**:
+
+```bash
+pgrep -af 'ssh -N.*127.0.0.1:2222'
+tail -n 20 ~/gpu-tunnel.log        # Option B
+```
+
+On the **Linode**:
+
+```bash
+ssh tunnel@45.56.74.188
+ss -ltn | grep '127.0.0.1:2222'    # should show LISTEN
+```
+
+Then reconnect from the laptop with the step 2 command.
+
+**Be careful when replacing an existing tunnel.** Only one process can bind `127.0.0.1:2222` on the Linode, and `ExitOnForwardFailure=yes` makes a second tunnel fail immediately while the old one is running. Also, if you are currently typing in a GPU session that is carried *through* the tunnel, killing the old tunnel disconnects that session. To switch from a foreground tunnel to a background one safely, either start the background tunnel from a GPU session that is directly on the campus network/VPN, or schedule it before killing the old one:
+
+```bash
+# On the GPU, while the old tunnel is still up:
+nohup bash -c 'sleep 10; exec ~/gpu-tunnel.sh' >> ~/gpu-tunnel.log 2>&1 < /dev/null &
+disown
+# Now stop the old foreground tunnel (Ctrl+C in its terminal, or kill its PID).
+# The session you are in may drop; the background loop binds 2222 about 10 s later.
+```
+
+If detaching is not permitted on the GPU or background processes get killed when your session ends, ask the university/IT about an approved persistent setup instead of relying on `nohup`; `tmux` is the next best option.
+
+### 1b. The three things, at a glance
+
+| Where | What has to stay running | How to check |
+|---|---|---|
+| **GPU server** | The detached reverse tunnel (tmux or `nohup` script from step 1a) | `pgrep -af 'ssh -N.*127.0.0.1:2222'` |
+| **Linode** | Nothing extra to start — just powered on with `sshd`, and the tunnel's listener `127.0.0.1:2222` | `ss -ltn \| grep '127.0.0.1:2222'` |
+| **Laptop** | Only your client session while you are using it | run step 2; closing it does not stop the GPU tunnel |
 
 ### 2. Connect from the laptop
 
