@@ -1,84 +1,132 @@
-# Experiment Results (`mystuff`)
+# Access a university server through a reverse SSH tunnel
 
-Concise summary of exploratory experiment results for this fork. All numbers below are **exploratory lab notes** tied to the git commit where they were recorded, not validated benchmark claims.
+Connect from any machine to a university server that normally accepts SSH only from the university network. A small public VPS (a Linode) relays the connection. The university server initiates the tunnel, so **no sudo is needed on it**.
 
-- **Dated debug notes, full pipelines, raw logs, & compatibility timeline:** [`debug/README.md`](debug/README.md)
-- **VideoSAUR YAML configs:** [`config/`](config/)
+**Current status:** The GPU → Linode reverse tunnel is already running (based on the user's report, not a live check). If connections fail, go to [Recovery](#recovery-restart-the-tunnel) — do **not** start a second tunnel while the existing one is up.
 
-> **Reproducibility caveat (`2026-12-16`):** PR #3 (`04e593d`, merging `b5c5ea3` and `87ec970`) changed default masking to `per_sample`, excluded the `t=0` anchor from masked-history loss, and fixed the multi-frame rollout loop. Results dated before `2026-12-16` were collected under the earlier defaults (pass `legacy_shared_mask=true`, `legacy_include_anchor_loss=true`, and `rollout.legacy_rollout_loop=true` to compare). PR #2 (`5465468`) added `causal.*` masking and `scripts/pendulum/infer_causal_slots.py`; PR #4 (`7cdbd83`) added `scripts/pendulum/compare_obs_frames_mc.py`.
+## How it works
 
----
+```
+University server ──outbound SSH tunnel──▶ Linode 127.0.0.1:2222 ◀──SSH── your machine
+```
 
-## 1. Pendulum — Parent/Child Masking (In Progress)
+- The university server holds the tunnel open.
+- The Linode listens only on its own loopback (`127.0.0.1:2222`) — never bind `0.0.0.0` or open `2222` in its firewall.
+- Your machine SSHs to the Linode and jumps through that listener to reach the university server.
 
-Source: [`debug/07_2026-12-16_c53c138_pendulum_parent_child_handoff.md`](debug/07_2026-12-16_c53c138_pendulum_parent_child_handoff.md) (`2026-12-16`, `c53c138` / PR #5 `e9b30ab`)
+## What you need
 
-- **Heuristic roles** (onset order over frames `[96, 160)` on `240` intervention rows, `0` skipped; not proof of physical causality): 1 parent + 3 children per video — parent slot counts `0=50, 1=78, 2=55, 3=57`; child slot counts `0=190, 1=162, 2=185, 3=183`.
-- **Training status** (`causal_child`, `num_masked_slots=1`, `child_reveal_frames=0`, `30` epochs configured, `348,000` train / `87,000` val samples, `wandb/offline-run-20261216_140002-xbkcn41p`): **Epoch 1, `200 / 10875` batches** — loss `~0.0413`, future loss `~0.0218`. No final rollout or VQA evaluation yet.
+| Item | Where it comes from |
+| --- | --- |
+| Shared private key `id_ed25519_cloud_shared` | **Google Drive** — download it to the machine you connect from |
+| Linode password (account `tunnel`) | **You type it** — the only secret you ever provide; never store it in this repo |
+| Running tunnel on the GPU | Already running; restart only via [Recovery](#recovery-restart-the-tunnel) |
 
----
+Concrete endpoints for this setup:
 
-## 2. Pendulum — Intervention $L_{\text{future}}$ (Slot MSE)
+- **GPU (university server):** `eecs-s-sail2025`, login `jichen@uark.edu`
+- **Linode (relay):** `45.56.74.188`, login `tunnel`
 
-Source: [`debug/06_2026-12-02_94a3956_pendulum_pipeline.md`](debug/06_2026-12-02_94a3956_pendulum_pipeline.md) (`2026-12-02`, `94a3956`, **pre-PR #3**)  
-Setup: 4-slot VideoSAUR (`step=100000`), C-JEPA predictor (`pendulum_cjepa_100k`, `lr=5e-4`, `num_masked_slots=1`, `history_size=6`, `num_preds=10`; `epoch_7_predictor.ckpt` referenced in script).
+### One-time key setup per machine
 
-### No-Intervention Baseline vs. Intervened (`OBS_FRAMES=128`, frames `128–159`)
+Download `id_ed25519_cloud_shared` from Google Drive, then:
 
-| Intervention | $n$ | No intervention MSE | Intervened MSE | $\Delta$ (Shift − Orig) |
-|---|---:|---:|---:|---:|
-| `light_shift` | 120 | `0.005539 ± 0.002730` | `0.050850 ± 0.021201` | `+0.045311` |
-| `torque_push` | 120 | `0.005475 ± 0.002883` | `0.020160 ± 0.003348` | `+0.014685` |
+```bash
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+mv ~/Downloads/id_ed25519_cloud_shared ~/.ssh/
+chmod 600 ~/.ssh/id_ed25519_cloud_shared
+```
 
-### `OBS_FRAMES` Sweep on `intervened/` (MSE over `[obs:160]`)
+Never generate, overwrite, or commit this key — its public half is already in the GPU account's `~/.ssh/authorized_keys`. (If you want tighter revocation per machine, generate a separate key instead: `ssh-keygen` on the new machine, then `ssh-copy-id` through the tunnel.) Protect all copies and delete them from retired machines.
 
-*Note: evaluating `[obs:160]` mixes forecast horizons (`64`, `60`, and `32` frames). The `obs=128` column comes from the Step 7.3 sweep run and differs slightly from Step 6.3 above.*
+## Connect from your machine
 
-| Intervention | `obs=96` (`96..159`) | `obs=100` (`100..159`) | `obs=128` (`128..159`) |
-|---|---:|---:|---:|
-| `torque_push` | `0.038855 ± 0.007391` | `0.035007 ± 0.007482` | `0.020461 ± 0.003451` |
-| `light_shift` | `0.049945 ± 0.016218` | `0.053721 ± 0.016729` | `0.052986 ± 0.022406` |
+```bash
+ssh -i ~/.ssh/id_ed25519_cloud_shared -o IdentitiesOnly=yes \
+  -J tunnel@45.56.74.188 -p 2222 \
+  -l 'jichen@uark.edu' 127.0.0.1
+```
 
----
+1. When prompted, enter the **Linode password** (account `tunnel`).
+2. The shared key authenticates you to the GPU — no university password needed.
+3. First connection on a new machine: verify the host keys before accepting them (see Troubleshooting).
 
-## 3. Pendulum — Earlier C-JEPA & ALOE VQA (No Intervention)
+Check that you are in: `hostname; whoami` → `eecs-s-sail2025`, `jichen@uark.edu`.
 
-Source: [`debug/05_2026-11-11_dba42e0_pendulum_wandb_aloe_notes.md`](debug/05_2026-11-11_dba42e0_pendulum_wandb_aloe_notes.md) (`2026-11-11`, `dba42e0`, **pre-PR #3**)
+One-shot version (no interactive shell):
 
-- **C-JEPA training** (`offline-run-20261111_113727-w8a3kgko`, epochs 1–4): `train/epoch_loss` `0.009843` → `0.003866`; `val/loss_future` `0.009927` → `0.009380`.
-- **ALOE VQA** (`aloe_pendulum_cjepa100k_ep4`, rolled-out frames `128–159`, `max_n_objects=3`, 2,400 train / 600 val scenes):
+```bash
+ssh -i ~/.ssh/id_ed25519_cloud_shared -o IdentitiesOnly=yes \
+  -J tunnel@45.56.74.188 -p 2222 -l 'jichen@uark.edu' 127.0.0.1 \
+  'hostname; whoami'
+```
 
-| Metric | Accuracy |
-|---|---:|
-| Descriptive | `76.25%` |
-| Explanatory | `98.00%` |
-| Predictive | `82.50%` |
-| Counterfactual | `97.08%` |
-| **Overall Multiple-Choice** | **`92.53%`** |
+### Non-interactive / scripted use
 
-- **Detached-shadow variant** (`pendulum_cjepa_6k`, epochs 1–3): `Val Loss` `0.0078` → `0.0075` → `0.0074`.
+SSH still needs the Linode password; supply it via `SSH_ASKPASS` (a local helper script that echoes it, with `SSH_ASKPASS_REQUIRE=force`). Keep that helper outside the repo and never commit the password. University MFA or policy may still prevent unattended sessions.
 
----
+## Recovery: restart the tunnel
 
-## 4. Push-T — Training & CEM Planning
+Only do this when connections are refused or the listener is gone. Log in to the GPU normally (campus network or VPN), then run **one** of the following — not both.
 
-Source: [`debug/01_2026-10-05_8d29fa6_pusht_and_env_setup.md`](debug/01_2026-10-05_8d29fa6_pusht_and_env_setup.md) (`2026-10-05`, `8d29fa6`, **pre-PR #3**)
+**Option A — tmux (simplest):**
 
-- **Predictor training** (`pusht_cjepa`, steps 0–24): `val/loss` `0.005252` → `0.003598`; `val/loss_future` `0.003017` → `0.002330` (min `0.002324` at step 22).
-- **Planning evaluation** (seeds `0, 1, 2`; `50` episodes each = `150` total; `pusht_expert_train`, `horizon=5`, `receding_horizon=5`, `action_block=5`, `goal_offset_steps=25`):
+```bash
+tmux new -d -s gpu-tunnel \
+  'ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+   -R 127.0.0.1:2222:localhost:22 tunnel@45.56.74.188'
+```
 
-| Policy | Successes | Success Rate (%) | Mean CEM Time (s) |
-|---|---:|---:|---:|
-| `pusht_videosaur_0` | `112 / 150` | `74.7 ± 10.1` | `837.2` |
-| `pusht_videosaur_1` | `135 / 150` | `90.0 ± 3.46` | `827.9` |
-| `pusht_videosaur_2` | `124 / 150` | `82.7 ± 5.0` | `831.0` |
+- Watch it: `tmux attach -t gpu-tunnel` (detach with `Ctrl+b` then `d`)
+- Restart: `tmux kill-session -t gpu-tunnel`, then rerun the command above
+- Alive check on the GPU: `pgrep -af 'ssh -N.*127.0.0.1:2222'`
 
----
+**Option B — `nohup` with auto-reconnect:**
 
-## 5. Slot-Extraction Visual Reports
+```bash
+cat > ~/gpu-tunnel.sh <<'EOF'
+#!/usr/bin/env bash
+while true; do
+  echo "[$(date -Is)] starting tunnel"
+  ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -R 127.0.0.1:2222:localhost:22 tunnel@45.56.74.188
+  echo "[$(date -Is)] tunnel exited (status $?); retrying in 10s"
+  sleep 10
+done
+EOF
+chmod 700 ~/gpu-tunnel.sh
+nohup ~/gpu-tunnel.sh >> ~/gpu-tunnel.log 2>&1 < /dev/null &
+disown
+```
 
-Standalone HTML explorers (open locally in a browser) and overlay scripts live under `debug/extraction_reports/`:
+> ⚠️ If the Linode password prompt fails (e.g. wrong password), this loop retries every 10 s and can look like a brute-force attempt — fail2ban on the Linode may block the GPU's IP. Stop it with `pkill -f gpu-tunnel.sh` while fixing auth.
 
-- Pendulum (4 slots): [`debug/extraction_reports/2026-10-23_86f5890_PENDULUM.html`](debug/extraction_reports/2026-10-23_86f5890_PENDULUM.html) (`2026-10-23`, `86f5890`)
-- CLEVRER `step=100000` (7 slots): [`debug/extraction_reports/2026-10-23_86f5890_CLEVRER_videosaur_step100000.html`](debug/extraction_reports/2026-10-23_86f5890_CLEVRER_videosaur_step100000.html) (`2026-10-23`, `86f5890`)
-- Overlay renderers: [`2026-10-28_4959534_pendulum_plot.py`](debug/extraction_reports/2026-10-28_4959534_pendulum_plot.py), [`2026-10-15_fa17c2f_clevrer_plot.py`](debug/extraction_reports/2026-10-15_fa17c2f_clevrer_plot.py)
+**Verify the tunnel:**
+
+- On the GPU: `pgrep -af 'ssh -N.*127.0.0.1:2222'` (and `tail -n 20 ~/gpu-tunnel.log` for Option B)
+- On the Linode: `ss -ltn | grep '127.0.0.1:2222'` → should show `LISTEN`
+
+**Replacing a running tunnel:** only one process can bind `127.0.0.1:2222`, and `ExitOnForwardFailure=yes` makes a second attempt fail immediately. Also, a session carried *through* the tunnel drops when you kill it. To switch safely, start the new tunnel from a GPU session that is directly on the campus network/VPN before stopping the old one.
+
+If detaching is not permitted on the GPU, use tmux, or ask university/IT about an approved persistent setup.
+
+## One tunnel serves everyone
+
+Multiple people and machines can connect at the same time through the same listener — everyone uses the same command and port `2222`, with their own university username and SSH credentials. You do **not** need a separate port or tunnel per person. The tunnel must stay up for all of those sessions; if it drops, new connections fail and active sessions may end.
+
+## Stop the tunnel
+
+On the GPU, press `Ctrl+C` in the terminal running the tunnel (or `tmux kill-session -t gpu-tunnel`). This disconnects the relay for everyone using it.
+
+## Troubleshooting
+
+- **Connection refused on `127.0.0.1:2222`** → the tunnel is down; run [Recovery](#recovery-restart-the-tunnel). The port is deliberately not public, so you must go through the Linode.
+- **Tunnel won't start / forward fails** → port `2222` is already bound (old tunnel still running) or the Linode disallows remote forwarding.
+- **GPU authentication fails** → check the key path and permissions (`chmod 600`), that you pass `-i` and `-o IdentitiesOnly=yes`, and that the key has no passphrase (or enter it when asked).
+- **Linode authentication fails** → the password is for account `tunnel`. Repeated failures can trip fail2ban — fix the credentials before retrying in a loop.
+- **Host-key warning** → stop and verify fingerprints through a trusted channel. When connecting to `[127.0.0.1]:2222`, the key presented should be the **GPU's** host key, not the Linode's. Never blindly accept a changed key.
+- **Tunnel starts but outbound SSH is blocked** → some university networks block it; try the campus network or VPN on the GPU.
+
+## Retiring access
+
+To revoke a machine: remove its public-key line from the GPU's `~/.ssh/authorized_keys`, and delete every local copy of the shared private key on that machine. Existing sessions are not terminated automatically.
