@@ -4,6 +4,8 @@ This guide lets you connect from another machine to a university server that nor
 
 **Before you start:** Check university policy and obtain any required approval. A reverse tunnel can bypass the network restrictions protecting the server. Don't use this setup if it is prohibited.
 
+**Current setup:** The GPU-to-Linode reverse tunnel is already running. To connect, go directly to [Connect from the laptop](#2-connect-from-the-laptop), or [set up a new trusted temporary server](#3-set-up-a-new-trusted-temporary-server). The tunnel setup instructions below are for recovery or reference; do not start a second tunnel while the existing one is running. This status is based on the user's report, not a live check.
+
 ## How it works
 
 ```text
@@ -29,7 +31,7 @@ Replace these placeholders in the commands below:
 
 ## 1. Start the tunnel on the university server
 
-First, log in to the university server as usual. From its terminal, run:
+Skip this step when the existing tunnel is running. If it needs to be restored, log in to the university server as usual. From its terminal, run:
 
 ```bash
 ssh -N \
@@ -96,9 +98,9 @@ This example matches the setup tested with the university GPU server and a Linod
 
 The existing setup has a key pair on the GPU named `~/.ssh/id_ed25519_cloud_shared` and `.pub`. Its public key is in the GPU account's `~/.ssh/authorized_keys`. Do not generate or overwrite it again. Its **private key** has also been copied to the laptop. Never share the private key in chat or put it in a repository.
 
-### 1. Keep the reverse tunnel running on the GPU
+### 1. Keep the reverse tunnel running on the GPU (recovery only)
 
-On the **GPU**, start this if it is not already running:
+The tunnel is already running; skip to [step 2](#2-connect-from-the-laptop) to connect. On the **GPU**, use this only if the existing tunnel is no longer running:
 
 ```bash
 ssh -N \
