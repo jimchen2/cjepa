@@ -10,7 +10,7 @@ Train VideoSAUR on the synthetic bouncing-balls dataset (`jimchen2/bouncing-ball
 
 | Name | Ball radius | Where | Status |
 |---|---|---|---|
-| 3× | 21–36 px | `~/bouncing_work/large_3x/` | Used for `runs3x/` |
+| 3× | 21–36 px | Deleted | Removed in 2026-12-18 cleanup |
 | 2× | 14–24 px | `~/bouncing_work/large2x/` | Uploaded to HF `jimchen2/bouncing-balls` (old version kept as backup) |
 | Shaded spheres | 14–24 px, shading and shadows | `~/bouncing_work/dummy3d/` | Local only, not on HF |
 
@@ -31,7 +31,7 @@ Masks were measured on 3 clips per checkpoint. "Max mask" is confidence (uniform
 | CLEVRER weights, 2×, 5k | 5k | 0.17 | 0.31 | Uniform, failed |
 | Earlier small-ball runs (in trash) | 3k–10k | 0.17–0.82 | 0.24–0.78 | Mixed; several learned |
 
-Full run paths are under `~/bouncing_work/runs2x*`, `runs3x/`, `dummy3d/runs/`, and `trash/`.
+Remaining run paths: `~/bouncing_work/runs2x_clevrerw/` (best run), `~/bouncing_work/dummy3d/runs/` (shaded spheres), and `~/bouncing_work/runs2x_fs/` (not ours). Failed and superseded runs were deleted on 2026-12-18.
 
 ## Findings
 
@@ -39,14 +39,13 @@ Full run paths are under `~/bouncing_work/runs2x*`, `runs3x/`, `dummy3d/runs/`, 
 - **Loss weights.** Our config uses featrec 0.1 and timesim 1.0. The CLEVRER config uses featrec 1.0 and timesim 0.3. Within 10k steps, the CLEVRER weights gave the most confident masks. This is not a clean 10k-vs-10k comparison.
 - **Flat timesim target.** The timesim target is nearly uniform (about 5.25 nats vs ln196 = 5.28). This does not explain the failure alone, since the CLEVRER checkpoint has an equally flat target.
 - **Separation is not verified per ball.** Mask statistics show committed, stable groups. Only a few overlays have been checked by eye. The best run's masks spread over about 4 slots, close to the 3–5 balls per clip.
-- **Trash decision.** Runs moved to `trash/` were chosen by loss, not masks. Several of them did learn non-uniform masks, so the criteria may need revisiting before anything is deleted.
+- **Cleanup.** On 2026-12-18 the failed and superseded runs were deleted, including `trash/`, the 5k runs, the killed 2× runs, and the 3× runs and dataset. The best run and the 2× dataset were kept.
 
 ## Open items
 
-1. Decide whether to delete `~/bouncing_work/trash/` or keep it.
-2. Decide whether runs past 5k steps are allowed. The current best run needs 10k.
-3. The shaded-sphere run and `base2x-clevrerw-224136` both went past the 5k cap.
-4. `clevrerw-50k-231752` on GPU 6 is not from this work and was not touched.
+1. Decide whether runs past 5k steps are allowed. The current best run needs 10k.
+2. The shaded-sphere run and `base2x-clevrerw-224136` both went past the 5k cap.
+3. `clevrerw-50k-231752` on GPU 6 is not from this work and was not touched.
 
 ## Scripts (on server)
 
