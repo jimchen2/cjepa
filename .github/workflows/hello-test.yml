@@ -1,0 +1,13 @@
+name: hello-test
+on:
+  workflow_dispatch:
+    inputs:
+      msg:
+        description: "message"
+        required: false
+        default: "hello from actions"
+jobs:
+  hello:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ inputs.msg }}"; hostname; date; curl -s -o /dev/null -w "%{http_code}\n" --connect-timeout 8 https://github.com || echo "curl github failed"
